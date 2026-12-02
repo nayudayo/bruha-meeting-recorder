@@ -155,7 +155,7 @@ ssh -p 2222 nayu@100.68.143.122 'cd /Users/nayu/code/bruhaOS/.claude/worktrees/1
 
 Next allows one dev server per project folder, so there's no second server on 3202. The signed-out check below uses a host name outside `.localhost` instead.
 
-These binaries exist on PC3: `pnpm`, `node`, `docker`, `supabase` and `git`. `cargo` doesn't, on purpose. Rust runs in the Docker image.
+These binaries exist on PC3: `pnpm`, `node`, `docker`, `supabase` and `git`. `cargo` is there too, but only at `/Users/nayu/.cargo/bin/cargo`: it isn't on the PATH of a plain `ssh` command, so use the full path. Linux builds that link PulseAudio or Tauri still run in the Docker image.
 
 **2. Check the Mac's ports are free.** (Mac)
 
@@ -186,20 +186,43 @@ curl -s -o /dev/null -w '%{http_code}' -H 'Host: os.bruha.test' http://127.0.0.1
 
 It should print `401`.
 
-**Re-running the automated pass.** `e2e/recordings-flow.mjs` runs the same path with a synthetic recording. Run it on PC3 with the stack and the 3201 server up and a built `recorder-cli`:
+**Re-running the automated pass (on PC3, over SSH).** `e2e/recordings-flow.mjs` runs the same path with a synthetic recording. Run it with the stack and the 3201 server up. It needs a built `recorder-cli` at `target/debug/recorder-cli`; build one with `/Users/nayu/.cargo/bin/cargo build -p recorder-cli` if it isn't there:
 
 ```
-node e2e/recordings-flow.mjs
+ssh -p 2222 nayu@100.68.143.122 'cd /Users/nayu/code/bruha-meeting-recorder/.claude/worktrees/spoke-1175-meeting-recorder && node e2e/recordings-flow.mjs'
 ```
 
 It reads these variables if you need to change them: `BRUHAOS_WEB_DIR`, `BRUHA_SERVER`, `RECORDER_CLI`, `BRUHA_NO_BYPASS_ADDR` and `BRUHA_NO_BYPASS_HOST`. It prints each step and ends with `E2E PASS`. The flow also runs `recordingsSeed.mjs` in its default mode, and that mode deletes keys named `E2E %`. The Rust contract test uses its own five keys, so run the contract steps after the flow and not between them.
 
-To run the contract test, write the keys to a file from the bruhaOS web folder, then run it from the recorder folder with the server and that file named. `recorder-core` needs no system libraries, so it builds with a plain `cargo` wherever Rust is installed:
+**The contract test (on PC3, over SSH).** It needs the stack and the 3201 server up, because it talks to the real upload API. Run it after the flow, not between the flow and the test. It takes three steps, and all three run on PC3: the seed needs the database on 55322, and the test needs the server on 3201.
+
+`recorder-core` needs no system libraries, so the test builds with PC3's own Rust. `cargo` is installed at `/Users/nayu/.cargo/bin/cargo` but isn't on the PATH of a plain `ssh` command, so use the full path. Docker isn't needed here, and a container on the default network couldn't reach the server on `127.0.0.1` anyway.
+
+1. Make the folder for the key file. It's gitignored, so a fresh checkout doesn't have it.
 
 ```
-node playwright/recordingsSeed.mjs --contract > <recorder folder>/tmp/contract.env
-BRUHA_E2E_SERVER=http://os.localhost:3201 BRUHA_E2E_ENV_FILE=<recorder folder>/tmp/contract.env cargo test -p recorder-core --features contract-test --test contract_local -- --ignored
+ssh -p 2222 nayu@100.68.143.122 'mkdir -p /Users/nayu/code/bruha-meeting-recorder/.claude/worktrees/spoke-1175-meeting-recorder/tmp'
 ```
+
+2. Seed five fresh keys into that file. The file holds keys.
+
+```
+ssh -p 2222 nayu@100.68.143.122 'cd /Users/nayu/code/bruhaOS/.claude/worktrees/1175-recordings/web && node playwright/recordingsSeed.mjs --contract > /Users/nayu/code/bruha-meeting-recorder/.claude/worktrees/spoke-1175-meeting-recorder/tmp/contract.env'
+```
+
+3. Run the test. It reads the keys from the file named in `BRUHA_E2E_ENV_FILE`, so nothing is sourced into your shell. All five cases should pass.
+
+```
+ssh -p 2222 nayu@100.68.143.122 'BRUHA_E2E_SERVER=http://os.localhost:3201 BRUHA_E2E_ENV_FILE=/Users/nayu/code/bruha-meeting-recorder/.claude/worktrees/spoke-1175-meeting-recorder/tmp/contract.env /Users/nayu/.cargo/bin/cargo test --manifest-path /Users/nayu/code/bruha-meeting-recorder/.claude/worktrees/spoke-1175-meeting-recorder/Cargo.toml -p recorder-core --features contract-test --test contract_local -- --ignored'
+```
+
+Delete the key file afterwards:
+
+```
+ssh -p 2222 nayu@100.68.143.122 'rm /Users/nayu/code/bruha-meeting-recorder/.claude/worktrees/spoke-1175-meeting-recorder/tmp/contract.env'
+```
+
+This is the command that was run on 2026-12-03 and printed `5 passed`. The Task 18 history doesn't record the exact command it used. To run the test from Docker you'd need host networking and `-e` flags that `scripts/docker-run.sh` doesn't have, so don't use that script for it.
 
 The test reads the keys from that file, so nothing is sourced into your shell. It passes when all five cases pass. The file holds keys: delete it afterwards.
 
