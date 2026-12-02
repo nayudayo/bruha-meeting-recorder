@@ -91,7 +91,7 @@ Without one of these, that part fails and the app tells you.
 - **Microphone.** Without it there's no mic track, and the recording doesn't start.
 - **Desktop folder access** (System Settings › Privacy & Security › Files and Folders). Without it the app can't save, and shows "Couldn't save to the Desktop. Recording did not start."
 
-**Windows.** The same three things live under Windows Settings › Privacy: microphone, audio and file access. The app's notices point you there.
+**Windows.** The same three things live under Windows Settings › Privacy: microphone, audio and file access. The tray menu rows point you there. The desktop notices are the same on every OS and don't name a settings page.
 
 **Linux.** There's no permission prompt. The app records through PulseAudio.
 
@@ -192,7 +192,16 @@ It should print `401`.
 node e2e/recordings-flow.mjs
 ```
 
-It reads these variables if you need to change them: `BRUHAOS_WEB_DIR`, `BRUHA_SERVER`, `RECORDER_CLI`, `BRUHA_NO_BYPASS_ADDR` and `BRUHA_NO_BYPASS_HOST`. It prints each step and ends with `E2E PASS`. The Rust contract test needs `recordingsSeed.mjs` first. Run it in its default mode before `--contract`, because the default mode deletes keys named `E2E %`.
+It reads these variables if you need to change them: `BRUHAOS_WEB_DIR`, `BRUHA_SERVER`, `RECORDER_CLI`, `BRUHA_NO_BYPASS_ADDR` and `BRUHA_NO_BYPASS_HOST`. It prints each step and ends with `E2E PASS`. The flow also runs `recordingsSeed.mjs` in its default mode, and that mode deletes keys named `E2E %`. The Rust contract test uses its own five keys, so run the contract steps after the flow and not between them.
+
+To run the contract test, write the keys to a file from the bruhaOS web folder, then run it from the recorder folder with the server and that file named. `recorder-core` needs no system libraries, so it builds with a plain `cargo` wherever Rust is installed:
+
+```
+node playwright/recordingsSeed.mjs --contract > <recorder folder>/tmp/contract.env
+BRUHA_E2E_SERVER=http://os.localhost:3201 BRUHA_E2E_ENV_FILE=<recorder folder>/tmp/contract.env cargo test -p recorder-core --features contract-test --test contract_local -- --ignored
+```
+
+The test reads the keys from that file, so nothing is sourced into your shell. It passes when all five cases pass. The file holds keys: delete it afterwards.
 
 ## Release checklist
 

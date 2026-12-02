@@ -184,7 +184,7 @@ Fields and the checkbox row use the 10 px radius; buttons and the Off | On pair 
 - **Extension status**: a status glyph and one line. A filled disc with "Connected", or a ring with "Not connected — load the extension, then reopen Chrome". Shape carries the state; the text colour does not change.
 - **Saved**: a filled disc and "Saved" in the footer under the button, announced with `role="status"`.
 - **Consent fields**: on the consent window the address and the key are optional, labelled "(optional)" in `ink-3`. The checkbox row is required and gates the one button.
-- **Notices**: desktop notifications are plain sentences, one per event, in `app/src-tauri/src/engine.rs` (`Note::text`). They name the fix when there is one ("Couldn't save to the Desktop. Recording did not start.", "Meeting audio is silent — check System Audio Recording permission."). Windows say "Windows Settings › Privacy"; macOS says "System Settings".
+- **Notices**: desktop notifications are plain sentences, one per event, in `app/src-tauri/src/engine.rs` (`Note::text`). They name the fix when there is one ("Couldn't save to the Desktop. Recording did not start.", "Meeting audio is silent — check System Audio Recording permission."). Notices are the same on every OS. The wording that names "Windows Settings › Privacy" or "System Settings" belongs to the tray menu rows in `app/src-tauri/src/tray.rs`, not to a notice.
 
 ## Do's and Don'ts
 
