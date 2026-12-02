@@ -383,7 +383,7 @@ Repo `bruhaOS` (new worktree, branch `feat/1175-recordings` from `main` — Depe
 ## Status
 
 **State:** in progress
-**Progress:** 18 of 20 tasks built (Tasks 12, 13, 14 and 15 awaiting the Mac/Windows/Meet live check in Task 20)
+**Progress:** 19 of 20 tasks built (Tasks 12, 13, 14 and 15 awaiting the Mac/Windows/Meet live check in Task 20)
 **Bob-reviewed:** yes (2026-12-01)
 **Last updated:** 2026-12-03
 
@@ -407,7 +407,7 @@ Repo `bruhaOS` (new worktree, branch `feat/1175-recordings` from `main` — Depe
 | 16 | Desktop upload worker | done (fake-server contract tests; real local-stack pass is Task 18) | 02959c3 + follow-up 343b4e5 | 2026-12-03 |
 | 17 | Security Audit — native host, key storage, uploader | done (0 crit/high; 2 MEDIUM fixed in 4fd4445: Windows pipe DACL + server SID check, AppImage stable host path; Windows second-user and real-AppImage runs unverified → Task 20) | 4fd4445 | 2026-12-03 |
 | 18 | Local end-to-end and contract pass on PC3 | done (`node e2e/recordings-flow.mjs` → E2E PASS; `contract_local` → 5 passed; step 6 2 h expiry body UNMEASURED; signed-out check uses `Host: os.bruha.test` on 3201 because Next dev allows one server per project dir) | 9952391 (code 122b007 + e2e fix) | 2026-12-03 |
-| 19 | DESIGN.md reconcile, README and install docs | pending | — | — |
+| 19 | DESIGN.md reconcile, README and install docs | done (docs only, lint 0 errors on both DESIGN.md files; bruhaOS web/DESIGN.md at 016d02c) | bc20e52 (bdd2d6d, 484e11e, bc20e52) | 2026-12-03 |
 | 20 | Runtime Verification (operator) — live Meet recording | pending | — | — |
 
 ### Execution amendments (Opera, 2026-12-02)
