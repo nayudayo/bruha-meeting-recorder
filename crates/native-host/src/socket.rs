@@ -38,26 +38,62 @@ mod unix {
     use std::os::unix::fs::DirBuilderExt;
     use std::path::{Path, PathBuf};
 
-    /// `$XDG_RUNTIME_DIR` on Linux (already private to the user). Elsewhere, and when that is
-    /// unset, a 0700 directory under the user's local data dir.
+    /// `$XDG_RUNTIME_DIR` on Linux (private to the user). Elsewhere, and when that is unset, an
+    /// `ipc` directory of its own under the app's data dir, so the 0700 mode never touches the
+    /// rest of that dir. Keep the path short: a Unix socket path must stay under 104 bytes.
     pub fn socket_dir() -> PathBuf {
         dirs::runtime_dir().unwrap_or_else(|| {
             dirs::data_local_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join("com.bruha.recorder")
+                .join("ipc")
         })
     }
 
     pub fn socket_path() -> PathBuf {
-        socket_dir().join(format!("{}.sock", socket_label()))
+        socket_dir().join(format!("{SOCKET_STEM}.sock"))
     }
 
+    /// Creates `dir` if needed and makes it readable by this user only.
     pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
     }
 
     pub fn name_for(path: &Path) -> io::Result<Name<'static>> {
         path.to_path_buf().to_fs_name::<GenericFilePath>()
+    }
+
+    /// Binds the socket file with mode 0600. macOS cannot `fchmod` a socket, so there the bind
+    /// happens without a mode and the file is chmod-ed straight after; the directory is 0700, so
+    /// nobody else can reach the file in between.
+    pub fn bind(path: &Path) -> io::Result<Listener> {
+        use interprocess::local_socket::ListenerOptions;
+        use interprocess::os::unix::local_socket::ListenerOptionsExt;
+        use std::os::unix::fs::PermissionsExt;
+        // sun_path is 104 bytes on macOS and 108 on Linux, with the terminating NUL.
+        if path.as_os_str().len() >= 100 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("socket path is too long for a Unix socket: {}", path.display()),
+            ));
+        }
+        let name = name_for(path)?;
+        let with_mode = ListenerOptions::new()
+            .name(name.clone())
+            .try_overwrite(true)
+            .mode(0o600)
+            .create_sync();
+        match with_mode {
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                let listener =
+                    ListenerOptions::new().name(name).try_overwrite(true).create_sync()?;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+                Ok(listener)
+            }
+            other => other,
+        }
     }
 }
 
@@ -112,29 +148,97 @@ pub fn connect() -> io::Result<Stream> {
 /// App side: binds the socket. Unix: the socket file is 0600 inside a 0700 directory, and a stale
 /// file from a crashed run is replaced. Only one app runs at a time (single-instance plugin).
 pub fn listen() -> io::Result<Listener> {
-    #[cfg(unix)]
-    {
-        let path = match override_value() {
-            Some(custom) => std::path::PathBuf::from(custom),
-            None => unix::socket_path(),
-        };
-        if let Some(dir) = path.parent() {
-            unix::ensure_private_dir(dir)?;
+    match override_value() {
+        Some(custom) => listen_custom(&custom),
+        None => {
+            #[cfg(unix)]
+            {
+                let path = unix::socket_path();
+                if let Some(dir) = path.parent() {
+                    unix::ensure_private_dir(dir)?;
+                }
+                unix::bind(&path)
+            }
+            #[cfg(windows)]
+            {
+                listen_custom(&socket_label())
+            }
         }
     }
-    listen_on(endpoint()?)
 }
 
-/// Binds a given name. The tests use it with a private socket name.
-pub fn listen_on(name: Name<'static>) -> io::Result<Listener> {
-    use interprocess::local_socket::ListenerOptions;
+/// Binds a caller-chosen name (a file path on Unix, a pipe name on Windows). The tests use it
+/// with a private socket; on Unix the file is still created with mode 0600.
+pub fn listen_custom(custom: &str) -> io::Result<Listener> {
     #[cfg(unix)]
     {
-        use interprocess::os::unix::local_socket::ListenerOptionsExt;
-        ListenerOptions::new().name(name).try_overwrite(true).mode(0o600).create_sync()
+        unix::bind(std::path::Path::new(custom))
     }
     #[cfg(windows)]
     {
-        ListenerOptions::new().name(name).create_sync()
+        use interprocess::local_socket::ListenerOptions;
+        ListenerOptions::new().name(name_from(custom)?).create_sync()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("bruha-socket-test-{}-{tag}", std::process::id()))
+    }
+
+    #[test]
+    fn the_socket_file_is_private_to_the_user() {
+        let dir = scratch("mode");
+        unix::ensure_private_dir(&dir).unwrap();
+        let path = dir.join("a.sock");
+        let _listener = listen_custom(path.to_str().unwrap()).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_socket_directory_is_made_private_even_when_it_already_exists() {
+        let dir = scratch("dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        unix::ensure_private_dir(&dir).unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_stale_socket_file_is_replaced() {
+        let dir = scratch("stale");
+        unix::ensure_private_dir(&dir).unwrap();
+        let path = dir.join("b.sock");
+        drop(listen_custom(path.to_str().unwrap()).unwrap());
+        std::fs::write(&path, b"leftover").unwrap();
+        let _again = listen_custom(path.to_str().unwrap()).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_path_too_long_for_a_unix_socket_is_refused_with_a_reason() {
+        let long = scratch(&"x".repeat(120));
+        let err = listen_custom(long.to_str().unwrap()).err().expect("refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn the_default_socket_lives_in_a_directory_of_its_own() {
+        let path = unix::socket_path();
+        assert!(path.to_string_lossy().ends_with("bruha-recorder.sock"));
+        assert!(path.as_os_str().len() < 100, "{}", path.display());
+    }
+
+    #[test]
+    fn labels_keep_only_safe_characters() {
+        assert_eq!(label_for("ana.maria o'neil"), "bruha-recorder-ana_maria_o_neil");
     }
 }

@@ -530,7 +530,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("bruha-ipc-test-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let name = native_host::socket::name_from(path.to_str().unwrap()).unwrap();
-        let listener = native_host::socket::listen_on(name.clone()).unwrap();
+        let listener = native_host::socket::listen_custom(path.to_str().unwrap()).unwrap();
 
         let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();

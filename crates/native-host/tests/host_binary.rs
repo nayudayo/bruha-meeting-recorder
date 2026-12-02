@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use interprocess::local_socket::traits::Listener as _;
 use native_host::codec::{Inbound, MAX_INBOUND, read_frame};
-use native_host::socket::{OVERRIDE_ENV, listen_on, name_from};
+use native_host::socket::{OVERRIDE_ENV, listen_custom};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -74,7 +74,7 @@ fn write_frame_raw(out: &mut impl Write, payload: &[u8]) {
 /// A one-connection app stand-in: acknowledges every line, reports each line and the close.
 fn fake_app(path: &str) -> (Receiver<Option<String>>, thread::JoinHandle<()>) {
     let _ = std::fs::remove_file(path);
-    let listener = listen_on(name_from(path).unwrap()).expect("listener");
+    let listener = listen_custom(path).expect("listener");
     let (tx, rx) = channel();
     let handle = thread::spawn(move || {
         let stream = listener.accept().expect("a host connects");
