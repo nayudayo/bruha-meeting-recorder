@@ -1,0 +1,1273 @@
+//! The recording engine: wires the pure state machine in `recorder-core` to real audio sources,
+//! the encoders, the speaker log and the manifest. It knows nothing about Tauri, so the tests
+//! drive it with fake sources.
+//!
+//! One recording at a time. `handle` runs an event through `state::step` and applies the effects;
+//! capture only ever starts from `Effect::StartCapture`, which the state machine emits only after
+//! consent (and, for Meet, only when the user turned auto-start on).
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use capture::align::TrackAligner;
+use capture::silence::{DEFAULT_THRESHOLD_DBFS, DEFAULT_WINDOW_MS, SilenceDetector};
+use capture::{AudioBlock, AudioSource, BlockSink, Counters, Receiver, RecvTimeoutError};
+use chrono::{DateTime, FixedOffset, Local, SecondsFormat};
+use recorder_core::clock::RecordingClock;
+use recorder_core::encoder::{EncoderOpts, FinishedFile, PartRoller};
+use recorder_core::manifest::{
+    self, ManifestStatus, RecordingManifest, SCHEMA_VERSION, Source, SpeakerSource, TrackEntry,
+};
+use recorder_core::messages::{ExtensionMessage, MsgKind};
+use recorder_core::naming::{self, TrackKind};
+use recorder_core::sidecar::SpeakerLog;
+use recorder_core::state::{
+    ActiveMeets, Effect, Event, NotifyKind, Session, State, accept_speaker_event, step,
+};
+use recorder_core::usage::Usage;
+
+use crate::settings::Settings;
+
+const FALLBACK_TITLE: &str = "Meeting";
+/// How long a consumer waits for a block before checking whether the run is over.
+const POLL: Duration = Duration::from_millis(50);
+/// `TrackRun::done` holds this until the run ends.
+const NOT_DONE: u64 = u64::MAX;
+/// Blocks a source's queue holds. `capture::SINK_CAPACITY_BLOCKS` (200) is 2 s only for 10 ms
+/// blocks; a small cpal callback can be a few milliseconds, so the engine sizes the queue for
+/// 2.5 ms blocks (Task 11 review note: size the queue by duration).
+const SINK_BLOCKS: usize = 1000;
+/// Quit and OS logout stop the recording within this long (plan: Shutdown drain).
+pub const SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
+const USAGE_FLUSH_EVERY: Duration = Duration::from_secs(60);
+
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    #[error("could not write to the Desktop folder: {0}")]
+    Desktop(String),
+    #[error("no audio source could start: {0}")]
+    Capture(String),
+}
+
+/// A desktop notification, by meaning. The app turns it into text and shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Note {
+    Started,
+    FinishSetup,
+    SecondCallIgnored,
+    DesktopWriteFailed,
+    CaptureFailed,
+    Saved { folder: String },
+    MeetingSilent,
+}
+
+impl Note {
+    pub fn text(&self) -> String {
+        match self {
+            Note::Started => "Recording started — tell the people in the call.".into(),
+            Note::FinishSetup => "Finish setup first.".into(),
+            Note::SecondCallIgnored => {
+                "Already recording another call. This one is not being recorded.".into()
+            }
+            Note::DesktopWriteFailed => {
+                "Couldn't save to the Desktop. Recording did not start.".into()
+            }
+            Note::CaptureFailed => {
+                "Couldn't open the microphone or the meeting audio. Recording did not start.".into()
+            }
+            Note::Saved { folder } => {
+                format!("Saved to Desktop › Meeting Recordings › {folder}. Uploading…")
+            }
+            Note::MeetingSilent => {
+                "Meeting audio is silent — check System Audio Recording permission.".into()
+            }
+        }
+    }
+}
+
+pub trait Notifier: Send + Sync {
+    fn notify(&self, note: Note);
+}
+
+/// Opens the audio devices. A trait so the tests can use fakes.
+pub trait SourceFactory: Send {
+    fn mic(&self) -> Result<Box<dyn AudioSource>, String>;
+    fn system(&self) -> Result<Box<dyn AudioSource>, String>;
+}
+
+/// The real devices.
+pub struct DeviceSources;
+
+impl SourceFactory for DeviceSources {
+    fn mic(&self) -> Result<Box<dyn AudioSource>, String> {
+        capture::mic::MicSource::default_device()
+            .map(|s| Box::new(s) as Box<dyn AudioSource>)
+            .map_err(|e| e.to_string())
+    }
+
+    fn system(&self) -> Result<Box<dyn AudioSource>, String> {
+        capture::default_system_source().map_err(|e| e.to_string())
+    }
+}
+
+/// Appends timestamped lines to `<dir>/recorder.log` and mirrors them to stderr.
+#[derive(Debug, Clone, Default)]
+pub struct Logger {
+    path: Option<PathBuf>,
+}
+
+impl Logger {
+    pub fn to_dir(dir: &Path) -> Self {
+        Self { path: Some(dir.join("recorder.log")) }
+    }
+
+    pub fn error(&self, message: &str) {
+        self.write("ERROR", message);
+    }
+
+    pub fn warn(&self, message: &str) {
+        self.write("WARN", message);
+    }
+
+    pub fn info(&self, message: &str) {
+        self.write("INFO", message);
+    }
+
+    fn write(&self, level: &str, message: &str) {
+        let line = format!("{} {level} {message}\n", Local::now().to_rfc3339());
+        eprint!("{line}");
+        if let Some(path) = &self.path {
+            let opened = OpenOptions::new().create(true).append(true).open(path);
+            if let Ok(mut file) = opened {
+                // A log that cannot be written must never stop a recording.
+                let _ = file.write_all(line.as_bytes());
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateLabel {
+    SetupNeeded,
+    Idle,
+    Recording,
+    Paused,
+    Stopping,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeakerNames {
+    /// Not a Meet-bound recording: the menu says nothing about names.
+    NotApplicable,
+    FromCaptions,
+    TurnOnCaptions,
+}
+
+/// Something the user should fix, shown as the reason line of an idle menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Alert {
+    DesktopDenied,
+    MeetingSilent,
+    DetectorBroken,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UploadFailure {
+    Offline { retry_at: String },
+    KeyRejected,
+    DailyLimit,
+    FileMissing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UploadPhase {
+    Uploading { file: u32, of: u32, done_bytes: u64, total_bytes: u64 },
+    WaitingForAddress,
+    WaitingForKey,
+    Failed(UploadFailure),
+    /// Deleted on bruhaOS: the Desktop copy stays and is never uploaded again.
+    Dropped,
+}
+
+/// What the uploader (Task 16) reports for the newest recording.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadProgress {
+    pub title: String,
+    pub phase: UploadPhase,
+}
+
+/// Why a finished recording is not uploading yet, from the settings alone.
+pub fn waiting_phase(settings: &Settings, has_key: bool) -> Option<UploadPhase> {
+    if !settings.upload_enabled {
+        None
+    } else if settings.server_url.is_none() {
+        Some(UploadPhase::WaitingForAddress)
+    } else if !has_key {
+        Some(UploadPhase::WaitingForKey)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayStatus {
+    pub state: StateLabel,
+    pub elapsed_ms: u64,
+    pub title: String,
+    pub upload: Option<UploadProgress>,
+    /// The alert as a sentence for logs; the tray renders `alert` itself.
+    pub warning: Option<String>,
+    pub alert: Option<Alert>,
+    pub speaker_names: SpeakerNames,
+    pub auto_start: bool,
+}
+
+struct TrackRun {
+    kind: TrackKind,
+    source: Box<dyn AudioSource>,
+    aligner: Arc<Mutex<TrackAligner>>,
+    counters: Arc<Counters>,
+    done: Arc<AtomicU64>,
+    consumer: JoinHandle<(Vec<FinishedFile>, Option<String>)>,
+}
+
+struct Active {
+    manifest_path: PathBuf,
+    base: String,
+    manifest: RecordingManifest,
+    clock: RecordingClock,
+    t0: Instant,
+    tracks: Vec<TrackRun>,
+    speakers: SpeakerLog,
+    speaker_events: usize,
+    silence: Arc<AtomicBool>,
+    silence_reported: bool,
+}
+
+fn track_name(kind: TrackKind) -> &'static str {
+    match kind {
+        TrackKind::Mic => "mic",
+        TrackKind::Meeting => "meeting",
+    }
+}
+
+fn rfc3339(t: DateTime<FixedOffset>) -> String {
+    t.to_rfc3339_opts(SecondsFormat::Secs, false)
+}
+
+fn track_entries(kind: TrackKind, files: &[FinishedFile]) -> Vec<TrackEntry> {
+    files
+        .iter()
+        .enumerate()
+        .map(|(i, f)| TrackEntry {
+            kind,
+            part: i as u32 + 1,
+            filename: f
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            bytes: f.bytes,
+            duration_ms: f.duration_ms,
+        })
+        .collect()
+}
+
+struct ConsumerArgs {
+    kind: TrackKind,
+    rx: Receiver<AudioBlock>,
+    dir: PathBuf,
+    base: String,
+    t0: Instant,
+    aligner: Arc<Mutex<TrackAligner>>,
+    done: Arc<AtomicU64>,
+    counters: Arc<Counters>,
+    silence_flag: Arc<AtomicBool>,
+    silence_window_ms: u64,
+}
+
+fn spawn_consumer(args: ConsumerArgs) -> JoinHandle<(Vec<FinishedFile>, Option<String>)> {
+    let ConsumerArgs { kind, rx, dir, base, t0, aligner, done, counters, silence_flag, silence_window_ms } = args;
+    let mut roller = PartRoller::new(&dir, &base, kind, EncoderOpts::default());
+    let mut detector = (kind == TrackKind::Meeting)
+        .then(|| SilenceDetector::new(DEFAULT_THRESHOLD_DBFS, silence_window_ms));
+    thread::spawn(move || {
+        let mut failure: Option<String> = None;
+        let mut write = |samples: &[f32], failure: &mut Option<String>| {
+            if samples.is_empty() || failure.is_some() {
+                return;
+            }
+            if let Some(alert) = detector.as_mut().and_then(|d| d.feed(samples)) {
+                counters.note(format!("meeting audio was silent for {} s", alert.silent_ms / 1000));
+                silence_flag.store(true, Ordering::SeqCst);
+            }
+            if let Err(e) = roller.write(samples) {
+                *failure = Some(format!("{} track could not be written: {e}", track_name(kind)));
+            }
+        };
+        let push = |block: AudioBlock| aligner.lock().expect("aligner lock poisoned").push(block);
+        loop {
+            match rx.recv_timeout(POLL) {
+                Ok(block) => write(&push(block), &mut failure),
+                Err(RecvTimeoutError::Timeout) => {
+                    if done.load(Ordering::SeqCst) != NOT_DONE {
+                        break;
+                    }
+                }
+                // The source ended on its own; its track still runs to the end of the recording.
+                Err(RecvTimeoutError::Disconnected) => {
+                    if done.load(Ordering::SeqCst) != NOT_DONE {
+                        break;
+                    }
+                    thread::sleep(POLL);
+                }
+            }
+        }
+        while let Ok(block) = rx.try_recv() {
+            write(&push(block), &mut failure);
+        }
+        if failure.is_none() {
+            let stop = t0 + Duration::from_nanos(done.load(Ordering::SeqCst));
+            let tail = aligner.lock().expect("aligner lock poisoned").finish(stop);
+            write(&tail, &mut failure);
+        }
+        match roller.finish() {
+            Ok(files) => (files, failure),
+            Err(e) => (
+                Vec::new(),
+                failure.or_else(|| Some(format!("{} track could not be finished: {e}", track_name(kind)))),
+            ),
+        }
+    })
+}
+
+/// Waits for a thread to finish, giving up at `limit`. A thread that misses the limit is left to
+/// finish on its own.
+fn join_bounded<T>(handle: JoinHandle<T>, limit: Instant) -> Option<T> {
+    while !handle.is_finished() {
+        if Instant::now() >= limit {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    handle.join().ok()
+}
+
+pub struct Engine {
+    settings: Settings,
+    output_root: PathBuf,
+    factory: Box<dyn SourceFactory>,
+    notifier: Arc<dyn Notifier>,
+    log: Logger,
+    /// The Meet calls the extension reports as open (Task 14 feeds it).
+    pub meets: ActiveMeets,
+    state: State,
+    active: Option<Active>,
+    upload: Option<UploadProgress>,
+    alert: Option<Alert>,
+    detector_broken: bool,
+    pub usage: Usage,
+    usage_path: Option<PathBuf>,
+    last_flush: Instant,
+    stop_reason: &'static str,
+    silence_window_ms: u64,
+    /// Called with the manifest path once a recording is saved (Task 16 enqueues the upload).
+    pub on_stopped: Box<dyn Fn(PathBuf) + Send>,
+}
+
+impl Engine {
+    pub fn new(
+        output_root: PathBuf,
+        settings: Settings,
+        factory: Box<dyn SourceFactory>,
+        notifier: Arc<dyn Notifier>,
+        log: Logger,
+    ) -> Self {
+        Self {
+            settings,
+            output_root,
+            factory,
+            notifier,
+            log,
+            meets: ActiveMeets::new(),
+            state: State::Idle,
+            active: None,
+            upload: None,
+            alert: None,
+            detector_broken: false,
+            usage: Usage::default(),
+            usage_path: None,
+            last_flush: Instant::now(),
+            stop_reason: "manual",
+            silence_window_ms: DEFAULT_WINDOW_MS,
+            on_stopped: Box::new(|_| {}),
+        }
+    }
+
+    /// Loads the usage counters from `path` and keeps writing them there.
+    pub fn with_usage_file(mut self, path: PathBuf) -> Self {
+        match Usage::load(&path) {
+            Ok(usage) => self.usage = usage,
+            Err(e) => self.log.warn(&format!("usage file could not be read, starting empty: {e}")),
+        }
+        self.usage_path = Some(path);
+        self
+    }
+
+    pub fn set_settings(&mut self, settings: Settings) {
+        self.settings = settings;
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    pub fn set_upload(&mut self, upload: Option<UploadProgress>) {
+        self.upload = upload;
+    }
+
+    pub fn set_detector_broken(&mut self, broken: bool) {
+        self.detector_broken = broken;
+    }
+
+    pub fn log(&self) -> &Logger {
+        &self.log
+    }
+
+    /// Takes the title from the newest open Meet call, else "Meeting"; there is no text entry.
+    pub fn manual_start(&mut self) -> Vec<Effect> {
+        let title = self.meets.latest_title().unwrap_or_else(|| FALLBACK_TITLE.to_string());
+        self.handle(Event::ManualStart { title })
+    }
+
+    /// Runs `event` through the state machine and applies what it asks for. Returns the effects
+    /// the state machine produced.
+    pub fn handle(&mut self, event: Event) -> Vec<Effect> {
+        self.stop_reason = match &event {
+            Event::MeetEnded { .. } => "call_ended",
+            _ => "manual",
+        };
+        let consent = self.settings.to_state();
+        let (next, effects) = step(&self.state, event, &consent);
+        self.state = next;
+        let mut start_failed = false;
+        for effect in &effects {
+            match effect {
+                Effect::StartCapture => {
+                    if let Err(e) = self.start_recording() {
+                        start_failed = true;
+                        self.log.error(&format!("start refused: {e}"));
+                        self.state = State::Idle;
+                        let note = match e {
+                            StartError::Desktop(_) => {
+                                self.alert = Some(Alert::DesktopDenied);
+                                Note::DesktopWriteFailed
+                            }
+                            StartError::Capture(_) => Note::CaptureFailed,
+                        };
+                        self.notifier.notify(note);
+                    }
+                }
+                Effect::Notify(kind) => {
+                    if start_failed && *kind == NotifyKind::Started {
+                        continue;
+                    }
+                    self.notifier.notify(match kind {
+                        NotifyKind::Started => Note::Started,
+                        NotifyKind::SecondCallIgnored => Note::SecondCallIgnored,
+                        NotifyKind::FinishSetup => Note::FinishSetup,
+                    });
+                }
+                Effect::PauseCapture => self.pause_capture(),
+                Effect::ResumeCapture => self.resume_capture(),
+                Effect::BindSession(code) => self.bind_session(code),
+                Effect::StopAndSave => self.stop_and_save(SHUTDOWN_BUDGET),
+                Effect::Ignore(_) => {}
+            }
+        }
+        effects
+    }
+
+    /// Quit or OS logout: stops and saves a recording in progress, bounded by [`SHUTDOWN_BUDGET`].
+    pub fn shutdown(&mut self) {
+        if matches!(self.state, State::Recording { .. } | State::Paused { .. }) {
+            let consent = self.settings.to_state();
+            self.state = step(&self.state, Event::Stop, &consent).0;
+            self.stop_reason = "quit";
+            self.stop_and_save(SHUTDOWN_BUDGET);
+        }
+        self.flush_usage();
+    }
+
+    /// Writes a speaker event to the sidecar at the recorded time of its receipt, only while audio
+    /// is being recorded for the bound call.
+    pub fn push_speaker(&mut self, msg: &ExtensionMessage, receipt: Instant) {
+        if !accept_speaker_event(&self.state, &msg.meet_session) {
+            return;
+        }
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        let Some(name) = msg.name.as_deref().filter(|n| !n.trim().is_empty()) else {
+            return;
+        };
+        let t_ms = active.clock.elapsed_ms(receipt);
+        let logged = match msg.kind {
+            MsgKind::SpeakerChanged => active.speakers.speaker_changed(t_ms, name),
+            MsgKind::CaptionBlock => {
+                active.speakers.caption_block(t_ms, msg.duration_ms.unwrap_or_default(), name, None)
+            }
+            _ => return,
+        };
+        match logged {
+            Ok(()) => active.speaker_events += 1,
+            Err(e) => self.log.error(&format!(
+                "recording={} speaker event not written: {e}",
+                active.manifest.client_recording_id
+            )),
+        }
+    }
+
+    /// Call about once a second: reports a silent meeting track once per recording and writes the
+    /// usage counters every 60 s.
+    pub fn tick(&mut self) {
+        let mut silent_id = None;
+        if let Some(active) = self.active.as_mut() {
+            if active.silence.load(Ordering::SeqCst) && !active.silence_reported {
+                active.silence_reported = true;
+                active
+                    .manifest
+                    .warnings
+                    .push("meeting audio was silent for 30 s; check the system audio permission".into());
+                if let Err(e) = manifest::write_atomic(&active.manifest_path, &active.manifest) {
+                    self.log.error(&format!("manifest not updated: {e}"));
+                }
+                silent_id = Some(active.manifest.client_recording_id);
+            }
+        }
+        if let Some(id) = silent_id {
+            self.alert = Some(Alert::MeetingSilent);
+            self.log.warn(&format!("recording={id} meeting audio is silent"));
+            self.notifier.notify(Note::MeetingSilent);
+        }
+        if self.last_flush.elapsed() >= USAGE_FLUSH_EVERY {
+            self.flush_usage();
+        }
+    }
+
+    pub fn status(&self) -> TrayStatus {
+        let session = self.state.session();
+        let state = match &self.state {
+            State::Idle if !self.settings.consent_acknowledged => StateLabel::SetupNeeded,
+            State::Idle => StateLabel::Idle,
+            State::Recording { .. } => StateLabel::Recording,
+            State::Paused { .. } => StateLabel::Paused,
+            State::Stopping { .. } => StateLabel::Stopping,
+        };
+        let speaker_names = match (&self.active, session) {
+            (Some(active), Some(s)) if s.meet_session.is_some() => {
+                if active.speaker_events > 0 {
+                    SpeakerNames::FromCaptions
+                } else {
+                    SpeakerNames::TurnOnCaptions
+                }
+            }
+            _ => SpeakerNames::NotApplicable,
+        };
+        let alert = match self.alert {
+            None if self.detector_broken => Some(Alert::DetectorBroken),
+            other => other,
+        };
+        TrayStatus {
+            state,
+            elapsed_ms: self
+                .active
+                .as_ref()
+                .map_or(0, |a| a.clock.elapsed_ms(Instant::now())),
+            title: session.map(|s| s.title.clone()).unwrap_or_default(),
+            upload: self.upload.clone(),
+            warning: alert.map(|a| format!("{a:?}")),
+            alert,
+            speaker_names,
+            auto_start: self.settings.meet_auto_start,
+        }
+    }
+
+    fn flush_usage(&mut self) {
+        self.last_flush = Instant::now();
+        let Some(path) = self.usage_path.clone() else {
+            return;
+        };
+        if self.usage.is_dirty() {
+            if let Err(e) = self.usage.save(&path) {
+                self.log.warn(&format!("usage not written: {e}"));
+            }
+        }
+    }
+
+    fn start_recording(&mut self) -> Result<(), StartError> {
+        let Some(session) = self.state.session().cloned() else {
+            return Err(StartError::Desktop("no session".into()));
+        };
+        let started = Local::now().fixed_offset();
+        let t0 = Instant::now();
+        let title = naming::sanitize_title(&session.title, FALLBACK_TITLE);
+
+        // 1. The folder and the first manifest. A refusal here means nothing is captured.
+        fs::create_dir_all(&self.output_root)
+            .map_err(|e| StartError::Desktop(format!("{}: {e}", self.output_root.display())))?;
+        let dir = naming::unique_dir(&self.output_root, &naming::folder_name(started, &title));
+        fs::create_dir(&dir).map_err(|e| StartError::Desktop(format!("{}: {e}", dir.display())))?;
+        let base = dir
+            .file_name()
+            .expect("unique_dir returns a named directory")
+            .to_string_lossy()
+            .into_owned();
+        let (bound, warning) = if session.source == Source::Manual {
+            self.meets.bind_for_manual()
+        } else {
+            (session.meet_session.clone(), None)
+        };
+        let manifest_path = dir.join(naming::manifest_file(&base));
+        let mut manifest = RecordingManifest {
+            schema_version: SCHEMA_VERSION,
+            client_recording_id: session.client_recording_id,
+            title,
+            source: session.source,
+            meet_session: bound.clone(),
+            started_at: rfc3339(started),
+            ended_at: None,
+            duration_ms: 0,
+            pauses: vec![],
+            tracks: vec![],
+            speaker_source: SpeakerSource::None,
+            warnings: warning.into_iter().collect(),
+            status: ManifestStatus::Recording,
+        };
+        if let Err(e) = manifest::write_atomic(&manifest_path, &manifest) {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(StartError::Desktop(e.to_string()));
+        }
+        if session.meet_session != bound {
+            self.rebind_state(bound);
+        }
+
+        // 2. Only now the audio sources, each into its own queue and aligner.
+        let silence = Arc::new(AtomicBool::new(false));
+        let mut tracks = Vec::new();
+        let mut failures = Vec::new();
+        let opened = [
+            (TrackKind::Mic, self.factory.mic()),
+            (TrackKind::Meeting, self.factory.system()),
+        ];
+        for (kind, opened) in opened {
+            let mut source = match opened {
+                Ok(source) => source,
+                Err(e) => {
+                    failures.push(format!("{} could not open: {e}", track_name(kind)));
+                    continue;
+                }
+            };
+            let (sink, rx) = BlockSink::bounded(SINK_BLOCKS);
+            let counters = sink.counters().clone();
+            if let Err(e) = source.start(sink) {
+                failures.push(format!("{} could not start: {e}", track_name(kind)));
+                continue;
+            }
+            let aligner = Arc::new(Mutex::new(TrackAligner::new(t0)));
+            let done = Arc::new(AtomicU64::new(NOT_DONE));
+            let consumer = spawn_consumer(ConsumerArgs {
+                kind,
+                rx,
+                dir: dir.clone(),
+                base: base.clone(),
+                t0,
+                aligner: aligner.clone(),
+                done: done.clone(),
+                counters: counters.clone(),
+                silence_flag: silence.clone(),
+                silence_window_ms: self.silence_window_ms,
+            });
+            tracks.push(TrackRun { kind, source, aligner, counters, done, consumer });
+        }
+        if tracks.is_empty() {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(StartError::Capture(failures.join("; ")));
+        }
+        manifest.warnings.extend(failures);
+        if let Err(e) = manifest::write_atomic(&manifest_path, &manifest) {
+            self.log.warn(&format!("manifest not updated after capture started: {e}"));
+        }
+
+        self.alert = None;
+        self.log.info(&format!(
+            "recording={} started source={:?} dir={}",
+            manifest.client_recording_id,
+            manifest.source,
+            dir.display()
+        ));
+        self.usage.record(
+            match manifest.source {
+                Source::Meet => "recordings_started.meet",
+                Source::Manual => "recordings_started.manual",
+            },
+            1,
+        );
+        let speakers = SpeakerLog::create(&dir, &base);
+        self.active = Some(Active {
+            manifest_path,
+            base,
+            manifest,
+            clock: RecordingClock::start(t0),
+            t0,
+            tracks,
+            speakers,
+            speaker_events: 0,
+            silence,
+            silence_reported: false,
+        });
+        Ok(())
+    }
+
+    /// Records which Meet call a manual recording takes names from, in the state machine's session.
+    fn rebind_state(&mut self, bound: Option<String>) {
+        let rebind = |s: &Session| Session { meet_session: bound.clone(), ..s.clone() };
+        self.state = match &self.state {
+            State::Recording { session } => State::Recording { session: rebind(session) },
+            State::Paused { session } => State::Paused { session: rebind(session) },
+            other => other.clone(),
+        };
+    }
+
+    fn bind_session(&mut self, code: &str) {
+        if let Some(active) = self.active.as_mut() {
+            active.manifest.meet_session = Some(code.to_string());
+            if let Err(e) = manifest::write_atomic(&active.manifest_path, &active.manifest) {
+                self.log.error(&format!("manifest not updated: {e}"));
+            }
+        }
+    }
+
+    fn rewrite_manifest(&mut self) {
+        if let Some(active) = self.active.as_mut() {
+            active.manifest.pauses = active.clock.pauses();
+            if let Err(e) = manifest::write_atomic(&active.manifest_path, &active.manifest) {
+                self.log.error(&format!(
+                    "recording={} manifest not written: {e}",
+                    active.manifest.client_recording_id
+                ));
+            }
+        }
+    }
+
+    fn pause_capture(&mut self) {
+        let now = Instant::now();
+        if let Some(active) = self.active.as_mut() {
+            active.clock.pause(now);
+            for run in &active.tracks {
+                run.aligner.lock().expect("aligner lock poisoned").pause(now);
+            }
+        }
+        self.rewrite_manifest();
+    }
+
+    fn resume_capture(&mut self) {
+        let now = Instant::now();
+        if let Some(active) = self.active.as_mut() {
+            active.clock.resume(now);
+            for run in &active.tracks {
+                run.aligner.lock().expect("aligner lock poisoned").resume(now);
+            }
+        }
+        self.rewrite_manifest();
+    }
+
+    /// Stops the sources, finishes the files, writes the manifest `Complete` and hands it to
+    /// `on_stopped`. A writer that does not finish within `budget` leaves the manifest
+    /// `Interrupted` with a warning.
+    fn stop_and_save(&mut self, budget: Duration) {
+        let Some(mut active) = self.active.take() else {
+            self.state = step(&self.state, Event::Saved, &self.settings.to_state()).0;
+            return;
+        };
+        let stop_at = Instant::now();
+        active.clock.resume(stop_at);
+        let track_end = stop_at.saturating_duration_since(active.t0).as_nanos() as u64;
+        let mut warnings = Vec::new();
+        for run in &mut active.tracks {
+            if let Err(e) = run.source.stop() {
+                warnings.push(format!("{} source did not stop cleanly: {e}", track_name(run.kind)));
+            }
+            run.done.store(track_end, Ordering::SeqCst);
+        }
+
+        let limit = Instant::now() + budget;
+        let mut mic = Vec::new();
+        let mut meeting = Vec::new();
+        let mut failures = Vec::new();
+        for run in active.tracks {
+            let name = track_name(run.kind);
+            let overruns = run.counters.overruns.load(Ordering::SeqCst);
+            match join_bounded(run.consumer, limit) {
+                Some((files, failure)) => {
+                    failures.extend(failure);
+                    match run.kind {
+                        TrackKind::Mic => mic = files,
+                        TrackKind::Meeting => meeting = files,
+                    }
+                }
+                None => failures.push(format!(
+                    "{name} writer did not finish in time; the file may be cut short"
+                )),
+            }
+            warnings.extend(run.counters.take_notes());
+            if overruns > 0 {
+                warnings.push(format!(
+                    "{name}: {overruns} audio block(s) were dropped because the writer fell behind; the gaps are silence"
+                ));
+                self.usage.record(&format!("capture_overruns.{name}"), overruns);
+            }
+            if run.counters.failed() {
+                warnings.push(format!("{name} track failed during the recording; it is silent from that point"));
+            }
+        }
+
+        let total = |files: &[FinishedFile]| files.iter().map(|f| f.duration_ms).sum::<u64>();
+        let speaker_files = match active.speakers.finish() {
+            Ok(files) => files,
+            Err(e) => {
+                failures.push(format!("speaker names could not be written: {e}"));
+                None
+            }
+        };
+        let mut manifest = active.manifest;
+        manifest.duration_ms = total(&mic).max(total(&meeting));
+        manifest.tracks = [
+            track_entries(TrackKind::Mic, &mic),
+            track_entries(TrackKind::Meeting, &meeting),
+        ]
+        .concat();
+        manifest.pauses = active.clock.pauses();
+        manifest.warnings.extend(warnings);
+        manifest.warnings.extend(failures.iter().cloned());
+        manifest.speaker_source = if speaker_files.is_some() {
+            SpeakerSource::Captions
+        } else {
+            SpeakerSource::None
+        };
+        manifest.ended_at = Some(rfc3339(Local::now().fixed_offset()));
+        manifest.status = if failures.is_empty() {
+            ManifestStatus::Complete
+        } else {
+            ManifestStatus::Interrupted
+        };
+        for failure in &failures {
+            self.log.error(&format!("recording={} {failure}", manifest.client_recording_id));
+        }
+        if let Err(e) = manifest::write_atomic(&active.manifest_path, &manifest) {
+            self.log.error(&format!(
+                "recording={} final manifest not written: {e}",
+                manifest.client_recording_id
+            ));
+        }
+        self.log.info(&format!(
+            "recording={} stopped duration_ms={}",
+            manifest.client_recording_id, manifest.duration_ms
+        ));
+        let reason = self.stop_reason;
+        self.usage.record(&format!("recordings_stopped.{reason}"), 1);
+
+        self.state = step(&self.state, Event::Saved, &self.settings.to_state()).0;
+        (self.on_stopped)(active.manifest_path.clone());
+        self.notifier.notify(Note::Saved { folder: active.base });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use capture::CaptureError;
+    use recorder_core::messages::parse_line;
+    use uuid::Uuid;
+
+    #[derive(Default)]
+    struct Notes(Mutex<Vec<Note>>);
+
+    impl Notifier for Notes {
+        fn notify(&self, note: Note) {
+            self.0.lock().unwrap().push(note);
+        }
+    }
+
+    impl Notes {
+        fn all(&self) -> Vec<Note> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    /// Streams a 20 ms block every 20 ms until stopped; `level` 0.0 is digital silence.
+    struct Fake {
+        kind: TrackKind,
+        level: f32,
+        run: Arc<AtomicBool>,
+        worker: Option<JoinHandle<()>>,
+        starts: Arc<AtomicU64>,
+    }
+
+    impl Fake {
+        fn boxed(kind: TrackKind, level: f32, starts: &Arc<AtomicU64>) -> Box<dyn AudioSource> {
+            Box::new(Self {
+                kind,
+                level,
+                run: Arc::new(AtomicBool::new(false)),
+                worker: None,
+                starts: starts.clone(),
+            })
+        }
+    }
+
+    impl AudioSource for Fake {
+        fn start(&mut self, sink: BlockSink) -> capture::Result<()> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            self.run.store(true, Ordering::SeqCst);
+            let run = self.run.clone();
+            let level = self.level;
+            self.worker = Some(thread::spawn(move || {
+                while run.load(Ordering::SeqCst) {
+                    sink.send(AudioBlock { samples: vec![level; 960], captured_at: Instant::now() });
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }));
+            Ok(())
+        }
+
+        fn stop(&mut self) -> capture::Result<()> {
+            self.run.store(false, Ordering::SeqCst);
+            if let Some(w) = self.worker.take() {
+                let _ = w.join();
+            }
+            Ok(())
+        }
+
+        fn track(&self) -> TrackKind {
+            self.kind
+        }
+    }
+
+    struct Fakes {
+        system_level: f32,
+        starts: Arc<AtomicU64>,
+        mic_fails: bool,
+        system_fails: bool,
+    }
+
+    impl SourceFactory for Fakes {
+        fn mic(&self) -> Result<Box<dyn AudioSource>, String> {
+            if self.mic_fails {
+                return Err(CaptureError::NoMicrophone.to_string());
+            }
+            Ok(Fake::boxed(TrackKind::Mic, 0.2, &self.starts))
+        }
+
+        fn system(&self) -> Result<Box<dyn AudioSource>, String> {
+            if self.system_fails {
+                return Err("no sound server".into());
+            }
+            Ok(Fake::boxed(TrackKind::Meeting, self.system_level, &self.starts))
+        }
+    }
+
+    struct Rig {
+        engine: Engine,
+        notes: Arc<Notes>,
+        root: PathBuf,
+        starts: Arc<AtomicU64>,
+        stopped: Arc<Mutex<Vec<PathBuf>>>,
+    }
+
+    fn consented() -> Settings {
+        Settings { consent_acknowledged: true, ..Settings::default() }
+    }
+
+    fn rig_with(settings: Settings, tweak: impl FnOnce(&mut Fakes)) -> Rig {
+        let root = std::env::temp_dir()
+            .join(format!("rc-engine-{}", Uuid::new_v4()))
+            .join("Meeting Recordings");
+        let starts = Arc::new(AtomicU64::new(0));
+        let mut fakes = Fakes { system_level: 0.2, starts: starts.clone(), mic_fails: false, system_fails: false };
+        tweak(&mut fakes);
+        let notes = Arc::new(Notes::default());
+        let mut engine = Engine::new(root.clone(), settings, Box::new(fakes), notes.clone(), Logger::default());
+        let stopped = Arc::new(Mutex::new(Vec::new()));
+        let sink = stopped.clone();
+        engine.on_stopped = Box::new(move |p| sink.lock().unwrap().push(p));
+        Rig { engine, notes, root, starts, stopped }
+    }
+
+    fn rig() -> Rig {
+        rig_with(consented(), |_| {})
+    }
+
+    fn only_folder(root: &Path) -> PathBuf {
+        let mut dirs: Vec<_> = fs::read_dir(root).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(dirs.len(), 1, "{dirs:?}");
+        dirs.remove(0)
+    }
+
+    fn read_manifest(dir: &Path) -> RecordingManifest {
+        let path = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().ends_with("recording.json"))
+            .expect("a manifest");
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn cleanup(rig: &Rig) {
+        let _ = fs::remove_dir_all(rig.root.parent().unwrap());
+    }
+
+    fn speaker(kind: &str, session: &str, extra: &str) -> ExtensionMessage {
+        parse_line(&format!(
+            r#"{{"v":1,"kind":"{kind}","meet_session":"{session}","at":0,"name":"Ana"{extra}}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn start_pause_resume_stop_write_both_tracks_and_a_complete_manifest() {
+        let mut rig = rig();
+        rig.engine.manual_start();
+        assert!(matches!(rig.engine.state(), State::Recording { .. }));
+        thread::sleep(Duration::from_millis(400));
+        rig.engine.handle(Event::Pause);
+        assert_eq!(rig.engine.status().state, StateLabel::Paused);
+        thread::sleep(Duration::from_millis(300));
+        rig.engine.handle(Event::Resume);
+        thread::sleep(Duration::from_millis(300));
+        rig.engine.handle(Event::Stop);
+
+        assert_eq!(rig.engine.state(), &State::Idle);
+        let dir = only_folder(&rig.root);
+        let files = names(&dir);
+        assert!(files.iter().any(|f| f.ends_with("- mic.ogg")), "{files:?}");
+        assert!(files.iter().any(|f| f.ends_with("- meeting.ogg")), "{files:?}");
+        let m = read_manifest(&dir);
+        assert_eq!(m.status, ManifestStatus::Complete);
+        assert_eq!(m.tracks.len(), 2);
+        assert_eq!(m.pauses.len(), 1);
+        let paused = m.pauses[0].end_ms - m.pauses[0].start_ms;
+        assert!((250..=450).contains(&paused), "{:?}", m.pauses);
+        assert!((500..=900).contains(&m.duration_ms), "{}", m.duration_ms);
+        assert_eq!(rig.stopped.lock().unwrap().len(), 1);
+        assert!(rig.notes.all().contains(&Note::Started));
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn a_manual_recording_with_no_speaker_events_writes_no_speakers_files() {
+        let mut rig = rig();
+        rig.engine.manual_start();
+        thread::sleep(Duration::from_millis(200));
+        rig.engine.handle(Event::Stop);
+        let dir = only_folder(&rig.root);
+        assert!(names(&dir).iter().all(|f| !f.contains("speakers")), "{:?}", names(&dir));
+        assert_eq!(read_manifest(&dir).speaker_source, SpeakerSource::None);
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn manual_start_names_the_folder_after_the_open_meet_title_else_meeting() {
+        let mut with_title = rig();
+        with_title.engine.meets.started("abc-defg-hij", Some("Weekly sync"), Instant::now());
+        with_title.engine.manual_start();
+        thread::sleep(Duration::from_millis(100));
+        with_title.engine.handle(Event::Stop);
+        let dir = only_folder(&with_title.root);
+        assert!(dir.file_name().unwrap().to_string_lossy().ends_with("Weekly sync"), "{dir:?}");
+        assert_eq!(read_manifest(&dir).meet_session.as_deref(), Some("abc-defg-hij"));
+        cleanup(&with_title);
+
+        let mut plain = rig();
+        plain.engine.manual_start();
+        thread::sleep(Duration::from_millis(100));
+        plain.engine.handle(Event::Stop);
+        let dir = only_folder(&plain.root);
+        assert!(dir.file_name().unwrap().to_string_lossy().ends_with("Meeting"), "{dir:?}");
+        cleanup(&plain);
+    }
+
+    #[test]
+    fn speaker_names_from_the_bound_call_land_in_the_sidecar_and_never_while_paused() {
+        let mut rig = rig();
+        rig.engine.meets.started("abc-defg-hij", Some("Weekly sync"), Instant::now());
+        rig.engine.manual_start();
+        thread::sleep(Duration::from_millis(100));
+        rig.engine.push_speaker(&speaker("speaker_changed", "abc-defg-hij", ""), Instant::now());
+        rig.engine.push_speaker(&speaker("speaker_changed", "other-call", ""), Instant::now());
+        assert_eq!(rig.engine.status().speaker_names, SpeakerNames::FromCaptions);
+        rig.engine.handle(Event::Pause);
+        rig.engine.push_speaker(&speaker("speaker_changed", "abc-defg-hij", ""), Instant::now());
+        rig.engine.handle(Event::Resume);
+        thread::sleep(Duration::from_millis(100));
+        rig.engine.push_speaker(
+            &speaker("caption_block", "abc-defg-hij", r#","duration_ms":50"#),
+            Instant::now(),
+        );
+        rig.engine.handle(Event::Stop);
+
+        let dir = only_folder(&rig.root);
+        let jsonl = names(&dir).into_iter().find(|f| f.ends_with("speakers.jsonl")).unwrap();
+        let lines = fs::read_to_string(dir.join(jsonl)).unwrap();
+        assert_eq!(lines.lines().count(), 2, "{lines}");
+        assert_eq!(read_manifest(&dir).speaker_source, SpeakerSource::Captions);
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn nothing_starts_before_consent_and_the_user_is_told_to_finish_setup() {
+        let mut rig = rig_with(Settings::default(), |_| {});
+        assert_eq!(rig.engine.status().state, StateLabel::SetupNeeded);
+        rig.engine.manual_start();
+        assert_eq!(rig.engine.state(), &State::Idle);
+        assert_eq!(rig.starts.load(Ordering::SeqCst), 0);
+        assert!(!rig.root.exists(), "no folder is made");
+        assert_eq!(rig.notes.all(), vec![Note::FinishSetup]);
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn a_meet_call_starts_a_recording_only_when_auto_start_is_on() {
+        let call = Event::MeetStarted { meet_session: "abc-defg-hij".into(), title: "Weekly sync".into() };
+        let mut off = rig();
+        off.engine.handle(call.clone());
+        assert_eq!(off.engine.state(), &State::Idle);
+        assert_eq!(off.starts.load(Ordering::SeqCst), 0);
+        cleanup(&off);
+
+        let mut on = rig_with(Settings { meet_auto_start: true, ..consented() }, |_| {});
+        on.engine.handle(call);
+        assert!(matches!(on.engine.state(), State::Recording { .. }));
+        thread::sleep(Duration::from_millis(150));
+        on.engine.handle(Event::MeetEnded { meet_session: "abc-defg-hij".into() });
+        assert_eq!(on.engine.state(), &State::Idle);
+        let m = read_manifest(&only_folder(&on.root));
+        assert_eq!(m.source, Source::Meet);
+        assert_eq!(on.engine.usage.total("recordings_stopped.call_ended"), 1);
+        cleanup(&on);
+    }
+
+    #[test]
+    fn an_unwritable_output_root_refuses_the_start_and_captures_nothing() {
+        let mut rig = rig();
+        let blocker = std::env::temp_dir().join(format!("rc-blocker-{}", Uuid::new_v4()));
+        fs::write(&blocker, b"a file, not a folder").unwrap();
+        rig.engine.output_root = blocker.join("Meeting Recordings");
+        rig.engine.manual_start();
+
+        assert_eq!(rig.engine.state(), &State::Idle);
+        assert_eq!(rig.starts.load(Ordering::SeqCst), 0, "no source was opened");
+        assert_eq!(rig.notes.all(), vec![Note::DesktopWriteFailed]);
+        assert_eq!(rig.engine.status().alert, Some(Alert::DesktopDenied));
+        fs::remove_file(&blocker).unwrap();
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn a_second_start_while_recording_is_ignored() {
+        let mut rig = rig();
+        rig.engine.manual_start();
+        rig.engine.manual_start();
+        assert_eq!(rig.starts.load(Ordering::SeqCst), 2, "one mic and one system source");
+        rig.engine.handle(Event::Stop);
+        assert_eq!(fs::read_dir(&rig.root).unwrap().count(), 1);
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn quitting_while_recording_saves_the_files() {
+        let mut rig = rig();
+        rig.engine.manual_start();
+        thread::sleep(Duration::from_millis(300));
+        rig.engine.shutdown();
+        assert_eq!(rig.engine.state(), &State::Idle);
+        let m = read_manifest(&only_folder(&rig.root));
+        assert_eq!(m.status, ManifestStatus::Complete);
+        assert_eq!(m.tracks.len(), 2);
+        assert_eq!(rig.stopped.lock().unwrap().len(), 1);
+        assert_eq!(rig.engine.usage.total("recordings_stopped.quit"), 1);
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn one_source_failing_keeps_the_other_track_and_says_so_in_the_manifest() {
+        let mut rig = rig_with(consented(), |f| f.mic_fails = true);
+        rig.engine.manual_start();
+        thread::sleep(Duration::from_millis(200));
+        rig.engine.handle(Event::Stop);
+        let m = read_manifest(&only_folder(&rig.root));
+        assert_eq!(m.tracks.len(), 1);
+        assert_eq!(m.tracks[0].kind, TrackKind::Meeting);
+        assert!(m.warnings.iter().any(|w| w.contains("mic could not open")), "{:?}", m.warnings);
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn both_sources_failing_refuses_the_start_and_leaves_no_folder() {
+        let mut rig = rig_with(consented(), |f| {
+            f.mic_fails = true;
+            f.system_fails = true;
+        });
+        rig.engine.manual_start();
+        assert_eq!(rig.engine.state(), &State::Idle);
+        assert_eq!(rig.notes.all(), vec![Note::CaptureFailed]);
+        assert_eq!(fs::read_dir(&rig.root).unwrap().count(), 0);
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn a_silent_meeting_track_is_reported_once_per_recording() {
+        let mut rig = rig_with(consented(), |f| f.system_level = 0.0);
+        rig.engine.silence_window_ms = 300;
+        rig.engine.manual_start();
+        thread::sleep(Duration::from_millis(900));
+        rig.engine.tick();
+        rig.engine.tick();
+        let silent = rig.notes.all().iter().filter(|n| **n == Note::MeetingSilent).count();
+        assert_eq!(silent, 1);
+        assert_eq!(rig.engine.status().alert, Some(Alert::MeetingSilent));
+        rig.engine.handle(Event::Stop);
+        let m = read_manifest(&only_folder(&rig.root));
+        assert!(m.warnings.iter().any(|w| w.contains("silent")), "{:?}", m.warnings);
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn waiting_phase_names_what_is_missing() {
+        let mut s = Settings::default();
+        assert_eq!(waiting_phase(&s, false), Some(UploadPhase::WaitingForAddress));
+        s.server_url = Some("https://os.example.com".into());
+        assert_eq!(waiting_phase(&s, false), Some(UploadPhase::WaitingForKey));
+        assert_eq!(waiting_phase(&s, true), None);
+        s.upload_enabled = false;
+        assert_eq!(waiting_phase(&s, false), None);
+    }
+}

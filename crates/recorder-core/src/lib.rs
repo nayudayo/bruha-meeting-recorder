@@ -5,6 +5,7 @@ pub mod messages;
 pub mod naming;
 pub mod sidecar;
 pub mod state;
+pub mod usage;
 
 use std::path::PathBuf;
 

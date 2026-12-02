@@ -1,0 +1,35 @@
+{
+  "baseURL": "http://localhost:1420",
+  "viewports": [420],
+  "themes": ["light", "dark"],
+  "auth": {
+    "strategy": "none",
+    "provider": "other",
+    "loginPath": "/login",
+    "probePath": "/",
+    "devBypassEnv": {},
+    "refreshAllow": [],
+    "envFiles": [".env.local", ".env"],
+    "signOutPaths": [
+      "/logout",
+      "/signout",
+      "/sign-out",
+      "/auth/logout",
+      "/auth/signout",
+      "/auth/sign-out"
+    ]
+  },
+  "allowedHosts": [],
+  "guardEnv": [],
+  "allowWrites": false,
+  "shotCap": 24,
+  "functional": {
+    "envFiles": [".env.local", ".env"],
+    "guardEnv": [],
+    "nonProdSupabaseRefs": [],
+    "testAccountNote": "",
+    "interactionCap": 12,
+    "denySelectors": [],
+    "denyText": ["(sign|log)[-_ ]?out"]
+  }
+}

@@ -1,0 +1,42 @@
+[package]
+name = "bruha-recorder"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "bruha_recorder_lib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bruha-recorder"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+capture = { workspace = true, features = ["mic", "system"] }
+chrono.workspace = true
+dirs = "=7.0.0"
+recorder-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "=2.13.0", features = ["tray-icon", "image-png"] }
+tauri-plugin-notification = "=2.8.1"
+tauri-plugin-single-instance = "=2.5.5"
+thiserror.workspace = true
+url = "2"
+uuid.workspace = true
+
+# The recorder key goes in the system credential store on macOS and Windows. Linux, and any machine
+# where no store opens, falls back to a 0600 file (Task 1 spike, step 6). The `keyring` v1 feature
+# is not used: it pulls zbus on Linux.
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = "=1.0.3"
+keyring-core = "=1.1.0"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring-core = "=1.1.0"
+windows-native-keyring-store = "=1.1.0"

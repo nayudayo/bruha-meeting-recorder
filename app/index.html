@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Bruha Recorder Settings</title>
+  </head>
+  <body>
+    <main class="win">
+      <div class="wscroll" id="form">
+        <div class="dividers">
+          <div class="fld">
+            <label for="address">bruhaOS address</label>
+            <input
+              id="address"
+              class="inp"
+              type="url"
+              inputmode="url"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Ask your admin for the address"
+              aria-describedby="address-hint address-error"
+            />
+            <span class="hint" id="address-hint">Recordings wait on this computer until this is set</span>
+            <span class="err" id="address-error" role="alert" hidden></span>
+          </div>
+
+          <div class="fld">
+            <span class="lbl" id="key-label">Recorder key</span>
+            <div class="keybox" id="key-saved" hidden>
+              <span>bos_rec_••••••••••••</span>
+              <button class="btn ghost sm" id="key-replace" type="button" aria-describedby="key-label">Replace</button>
+            </div>
+            <input
+              id="key"
+              class="inp mono"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="bos_rec_…"
+              aria-labelledby="key-label"
+              aria-describedby="key-error"
+              hidden
+            />
+            <span class="err" id="key-error" role="alert" hidden></span>
+          </div>
+
+          <div class="setrow">
+            <div class="t" id="auto-label">Meet auto-start</div>
+            <div class="seg" id="auto" role="group" aria-labelledby="auto-label">
+              <button type="button" data-value="off" aria-pressed="true">Off</button>
+              <button type="button" data-value="on" aria-pressed="false">On</button>
+            </div>
+          </div>
+
+          <div class="setrow">
+            <div class="t" id="upload-label">Upload after recording</div>
+            <div class="seg" id="upload" role="group" aria-labelledby="upload-label">
+              <button type="button" data-value="off" aria-pressed="false">Off</button>
+              <button type="button" data-value="on" aria-pressed="true">On</button>
+            </div>
+          </div>
+
+          <div class="setrow">
+            <div>
+              <div class="t">Chrome extension</div>
+              <span class="glyph ring" id="extension">Not connected — load the extension, then reopen Chrome</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <footer class="wfoot">
+        <button id="save" class="btn wide" type="button">Save</button>
+        <span class="glyph disc" id="saved" role="status" hidden>Saved</span>
+        <span class="err" id="form-error" role="alert" hidden></span>
+      </footer>
+    </main>
+    <script type="module" src="/src/settings.ts"></script>
+  </body>
+</html>

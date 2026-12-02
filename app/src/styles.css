@@ -1,0 +1,484 @@
+/* Bruha Recorder windows. Tokens, faces and controls come from bruhaOS (web/DESIGN.md, D9 A):
+   monochrome chrome on a warm ground, one ember accent held back for the brand mark. */
+
+@font-face {
+  font-family: "Inter";
+  src: url("./fonts/inter-var.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: block;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("./fonts/jetbrains-mono-var.woff2") format("woff2");
+  font-weight: 100 800;
+  font-display: block;
+}
+
+@font-face {
+  font-family: "TAN Garland";
+  src: url("./fonts/tan-garland.woff2") format("woff2");
+  font-weight: 400;
+  font-display: block;
+}
+
+:root {
+  color-scheme: light dark;
+
+  --ground: #f1f0ec;
+  --paper: #fbfaf7;
+  --sheet: #ffffff;
+  --ink: #141413;
+  --ink-2: #48484c;
+  --ink-3: #66666c;
+  --line: rgba(20, 20, 19, 0.12);
+  --line-strong: rgba(20, 20, 19, 0.26);
+  --control-edge: rgba(20, 20, 19, 0.52);
+  --column: #eceae4;
+  --ember: #ff5b23;
+  --focus: #e24a12;
+  --danger: #b42318;
+  --danger-wash: rgba(180, 35, 24, 0.08);
+  --texture: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='g' filterUnits='userSpaceOnUse' x='0' y='0' width='160' height='160' color-interpolation-filters='sRGB'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.8' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='2.4 0 0 0 -.7 2.4 0 0 0 -.7 2.4 0 0 0 -.7 0 0 0 0 .047'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23g)'/%3E%3C/svg%3E");
+  --texture-size: 160px;
+
+  --r-sm: 10px;
+  --r-full: 999px;
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --t-state: 160ms;
+
+  --display: "TAN Garland", Georgia, "Times New Roman", serif;
+  --body:
+    "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui,
+    sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --fs-h2: 1.625rem;
+  --fs-body: 0.9375rem;
+  --fs-sm: 0.875rem;
+  --fs-fine: 0.8125rem;
+  --tap: 44px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ground: #0e0f12;
+    --paper: #15161a;
+    --sheet: #1b1c21;
+    --ink: #eceae4;
+    --ink-2: #bdbec3;
+    --ink-3: #93949a;
+    --line: rgba(236, 234, 228, 0.16);
+    --line-strong: rgba(236, 234, 228, 0.3);
+    --control-edge: rgba(236, 234, 228, 0.5);
+    --column: #101115;
+    --focus: #ff5b23;
+    --danger: #ff8a7a;
+    --danger-wash: rgba(255, 138, 122, 0.1);
+    --texture: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='g' filterUnits='userSpaceOnUse' x='0' y='0' width='160' height='160' color-interpolation-filters='sRGB'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.8' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='2.4 0 0 0 -.7 2.4 0 0 0 -.7 2.4 0 0 0 -.7 0 0 0 0 .085'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23g)'/%3E%3C/svg%3E");
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+:where(*) {
+  margin: 0;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  background: var(--ground);
+  color: var(--ink);
+  font: 400 var(--fs-body) / 1.55 var(--body);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+/* Set by api.ts in the Vite dev server only: draw the real 420x560 window on a grey table. */
+html[data-frame="preview"] {
+  background: #7d7d80;
+}
+
+html[data-frame="preview"] body {
+  height: 560px;
+  overflow: hidden;
+}
+
+h1 {
+  text-wrap: balance;
+}
+
+p {
+  text-wrap: pretty;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  appearance: none;
+}
+
+svg {
+  display: block;
+}
+
+::selection {
+  background: rgba(255, 91, 35, 0.28);
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+/* ---- window frame: a scrolling body over a pinned footer ---- */
+
+.win {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  background: var(--ground) var(--texture) 0 0 / var(--texture-size);
+}
+
+.wscroll {
+  position: relative;
+  display: grid;
+  flex: 1;
+  gap: 20px;
+  align-content: start;
+  min-height: 0;
+  padding: 24px;
+  overflow-y: auto;
+  scrollbar-width: none;
+  /* The bar is hidden, so the last 24px fade out: a cut-off field reads as "more below". The
+     bottom padding is 24px, so at the end of the scroll the fade only covers padding. */
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 24px), transparent);
+}
+
+.wscroll:focus-visible {
+  outline-offset: -2px;
+}
+
+.wscroll::-webkit-scrollbar {
+  display: none;
+}
+
+.wfoot {
+  display: grid;
+  gap: 8px;
+  padding: 16px 24px 20px;
+  border-top: 1px solid var(--line);
+  background: var(--ground);
+}
+
+.whead {
+  display: grid;
+  gap: 10px;
+}
+
+.whead svg {
+  color: var(--ink);
+}
+
+.whead h1 {
+  font: 400 var(--fs-h2) / 1.22 var(--display);
+  letter-spacing: -0.01em;
+}
+
+.whead p {
+  color: var(--ink-2);
+}
+
+/* ---- controls ---- */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5em;
+  min-height: var(--tap);
+  padding: 0 1.35em;
+  border: 1px solid var(--ink);
+  border-radius: var(--r-full);
+  background: var(--ink);
+  color: var(--ground);
+  font: 500 var(--fs-body) / 1 var(--body);
+  white-space: nowrap;
+  transition:
+    background-color var(--t-state) var(--ease),
+    border-color var(--t-state) var(--ease),
+    transform var(--t-state) var(--ease),
+    opacity var(--t-state) var(--ease);
+}
+
+.btn.wide {
+  width: 100%;
+}
+
+.btn.ghost {
+  background: transparent;
+  color: var(--ink);
+  border-color: var(--control-edge);
+}
+
+.btn.sm {
+  padding: 0 1em;
+  font-size: var(--fs-sm);
+}
+
+.btn:active {
+  transform: scale(0.97);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .btn:hover {
+    background: var(--ink-2);
+    border-color: var(--ink-2);
+  }
+
+  .btn.ghost:hover {
+    background: var(--line);
+    border-color: var(--ink);
+  }
+}
+
+.btn[aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.btn[aria-busy="true"] {
+  cursor: progress;
+}
+
+.btn[aria-busy="true"]::after {
+  content: "";
+  width: 0.9em;
+  height: 0.9em;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: spin 800ms linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.fld {
+  display: grid;
+  gap: 6px;
+}
+
+.fld label,
+.fld .lbl {
+  font: 600 var(--fs-sm) / 1.35 var(--body);
+}
+
+.opt {
+  font-weight: 400;
+  color: var(--ink-3);
+}
+
+.inp {
+  width: 100%;
+  min-height: 48px;
+  padding: 12px 14px;
+  border: 1px solid var(--control-edge);
+  border-radius: var(--r-sm);
+  background: var(--sheet);
+  color: var(--ink);
+  font: 400 1rem / 1.4 var(--body);
+  transition:
+    border-color var(--t-state) var(--ease),
+    background-color var(--t-state) var(--ease);
+}
+
+.inp::placeholder {
+  color: var(--ink-3);
+}
+
+.inp.mono {
+  font: 400 var(--fs-sm) / 1.4 var(--mono);
+}
+
+.inp[aria-invalid="true"] {
+  border-color: var(--danger);
+  background: var(--danger-wash);
+}
+
+.hint {
+  font-size: var(--fs-fine);
+  color: var(--ink-3);
+}
+
+.err {
+  display: flex;
+  gap: 0.45em;
+  align-items: center;
+  font-size: var(--fs-fine);
+  font-weight: 500;
+  color: var(--danger);
+}
+
+.check {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  min-height: var(--tap);
+  padding: 12px 14px;
+  border: 1px solid var(--control-edge);
+  border-radius: var(--r-sm);
+  background: var(--sheet);
+  cursor: pointer;
+}
+
+.check input {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  margin: 1px 0 0;
+  accent-color: var(--ink);
+}
+
+.check b {
+  font-weight: 600;
+}
+
+/* Off | On: a pair of buttons, never a slider. The pressed one is the inverted pair. */
+.seg {
+  display: inline-flex;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-full);
+  background: var(--column);
+}
+
+.seg button {
+  display: grid;
+  place-items: center;
+  min-width: 56px;
+  min-height: 38px;
+  padding: 0 14px;
+  border-radius: var(--r-full);
+  color: var(--ink-2);
+  font-weight: 500;
+  font-size: var(--fs-sm);
+  transition:
+    background-color var(--t-state) var(--ease),
+    color var(--t-state) var(--ease);
+}
+
+.seg button[aria-pressed="true"] {
+  background: var(--ink);
+  color: var(--ground);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .seg button[aria-pressed="false"]:hover {
+    background: var(--line);
+    color: var(--ink);
+  }
+}
+
+.setrow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: center;
+}
+
+.setrow .t {
+  font: 600 var(--fs-sm) / 1.35 var(--body);
+}
+
+.dividers {
+  display: grid;
+  gap: 14px;
+}
+
+.dividers > * + * {
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.keybox {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 48px;
+  padding: 0 6px 0 14px;
+  border: 1px solid var(--control-edge);
+  border-radius: var(--r-sm);
+  background: var(--sheet);
+  font: 400 var(--fs-sm) / 1.4 var(--mono);
+}
+
+.keybox span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Status is a shape, never a hue: disc = on, ring = off. */
+.glyph {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: var(--fs-sm);
+  line-height: 1.4;
+  color: var(--ink);
+}
+
+.glyph::before {
+  content: "";
+  flex: none;
+  width: 9px;
+  height: 9px;
+  margin-top: 0.38em;
+  border-radius: 50%;
+}
+
+.glyph.disc::before {
+  background: currentColor;
+}
+
+.glyph.ring::before {
+  border: 1.5px solid currentColor;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+
+  .btn[aria-busy="true"]::after {
+    animation: none;
+    border-right-color: currentColor;
+    opacity: 0.6;
+  }
+}

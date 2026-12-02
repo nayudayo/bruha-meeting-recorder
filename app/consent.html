@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Bruha Recorder</title>
+  </head>
+  <body>
+    <main class="win">
+      <div class="wscroll" id="form">
+        <header class="whead">
+          <svg width="28" height="28" viewBox="20 44 216 168" aria-hidden="true">
+            <path fill="currentColor" d="M20 128A145.5 145.5 0 0 1 236 128A145.5 145.5 0 0 1 20 128ZM118 52V204H138V52ZM102 44V56H154V44ZM102 200V212H154V200Z" />
+            <path fill="var(--ember)" d="M118 80.344A145.5 145.5 0 0 1 138 80.344L138 175.656A145.5 145.5 0 0 1 118 175.656Z" />
+          </svg>
+          <h1>Before you record</h1>
+          <p>
+            You are responsible for telling everyone in the call that you are recording. Under the
+            Data Privacy Act, recordings of people's voices are personal data.
+          </p>
+        </header>
+
+        <label class="check" for="ack">
+          <input id="ack" type="checkbox" aria-describedby="reason" />
+          <span><b>I will tell participants before recording</b></span>
+        </label>
+
+        <div class="setrow">
+          <div class="t" id="auto-label">
+            Start recording automatically when I join a Google Meet call
+          </div>
+          <div class="seg" id="auto" role="group" aria-labelledby="auto-label">
+            <button type="button" data-value="off" aria-pressed="true">Off</button>
+            <button type="button" data-value="on" aria-pressed="false">On</button>
+          </div>
+        </div>
+
+        <div class="fld">
+          <label for="address">bruhaOS address <span class="opt">(optional)</span></label>
+          <input
+            id="address"
+            class="inp"
+            type="url"
+            inputmode="url"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="Ask your admin for the address"
+            aria-describedby="address-error"
+          />
+          <span class="err" id="address-error" role="alert" hidden></span>
+        </div>
+
+        <div class="fld">
+          <label for="key">Recorder key <span class="opt">(optional)</span></label>
+          <input
+            id="key"
+            class="inp mono"
+            type="text"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="bos_rec_…"
+            aria-describedby="key-error"
+          />
+          <span class="err" id="key-error" role="alert" hidden></span>
+        </div>
+      </div>
+
+      <footer class="wfoot">
+        <button id="continue" class="btn wide" type="button" aria-disabled="true">Continue</button>
+        <span class="hint" id="reason">Tick “I will tell participants before recording” to continue.</span>
+        <span class="err" id="form-error" role="alert" hidden></span>
+      </footer>
+    </main>
+    <script type="module" src="/src/consent.ts"></script>
+  </body>
+</html>

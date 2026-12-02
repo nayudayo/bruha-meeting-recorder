@@ -1,6 +1,25 @@
 {
   "formatter": { "indentStyle": "space", "indentWidth": 2 },
   "files": {
-    "includes": ["**", "!**/target", "!**/node_modules", "!**/dist", "!**/tmp", "!docs"]
-  }
+    "includes": [
+      "**",
+      "!**/target",
+      "!**/node_modules",
+      "!**/dist",
+      "!**/tmp",
+      "!**/gen",
+      "!docs",
+      "!DESIGN.md"
+    ]
+  },
+  "overrides": [
+    {
+      "includes": ["**/*.css"],
+      "linter": { "rules": { "complexity": { "noImportantStyles": "off" } } }
+    },
+    {
+      "includes": ["**/*.html"],
+      "linter": { "rules": { "a11y": { "useSemanticElements": "off" } } }
+    }
+  ]
 }

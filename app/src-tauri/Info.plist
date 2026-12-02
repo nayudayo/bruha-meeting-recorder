@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>Bruha Recorder records the meeting audio you hear so it can be saved and transcribed.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Bruha Recorder records your microphone as a separate track.</string>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>Bruha Recorder saves your recordings to the Desktop.</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.2</string>
+</dict>
+</plist>
