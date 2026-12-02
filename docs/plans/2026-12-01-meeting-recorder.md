@@ -13,6 +13,9 @@ design_loadout: [frontend-design-spatial-design, frontend-design-interaction-des
 
 **Problem:** N/A — additive work, no prior problem (net-new feature). Gap filled: the team has no way to capture Meet calls with per-side audio for manual transcription, and no shared place to find the files.
 
+**Symptom vs. Generator:** N/A — not a bug fix.
+**Reproduction grounding:** N/A — not a bug fix.
+
 **Intent / Optimizing-for:**
 - Outcome: Nayu's team records Google Meet calls with separate mic and meeting-audio tracks plus a speaker-names sidecar, gets the files on their Desktop, and finds them on a staff-only Recordings page in bruhaOS to download for manual transcription.
 - Optimizing-for: a working end-to-end v1 on one OS with the other two OS capture paths built and smoke-tested > polish; smallest bruhaOS change that reuses existing patterns > new infrastructure.
@@ -23,7 +26,7 @@ design_loadout: [frontend-design-spatial-design, frontend-design-interaction-des
 **Architecture:** Two repos. (1) `bruha-meeting-recorder` (greenfield): a Tauri v2 app whose Rust side holds a pure `recorder-core` crate (naming, clock, state machine, Opus/Ogg writer, sidecar writers, upload worker) plus a `capture` crate with one system-audio backend per OS behind one trait and a wall-clock aligner; a small Native Messaging host binary forwards Chrome-extension events to the running app over a local socket; an MV3 Chrome extension reads Meet's DOM for call start/end, title and caption speaker names. (2) `bruhaOS/web` (brownfield-additive): a migration adding `recorder_keys`, `recordings`, `recording_files`; bearer-key route handlers (external os-origin paths `/api/recordings…`, files under `os/api/recordings`) that mint signed Storage upload URLs (bytes go desktop → Storage, never through the app, as `storage.ts:41-45` documents); a `/recordings` page built on the Drive page's list pattern, with downloads at `/recording-files/{id}/{fileId}` (file `os/recording-files/[id]/[fileId]/route.ts`, team-files style). Neither repo has `docs/diary/architecture.md` (checked 2026-12-01), so no documented boundary is crossed; the bruhaOS change follows the layout the Drive feature uses (`shared/db`, `shared/domain`, `shared/storage`, `os/(app)/<route>`, `os/api/<name>/route.ts`, `os/team-files/[id]/route.ts`).
 
 **Tech Stack:**
-- Desktop (greenfield, Rust + TS): Tauri 2.13.0, `cpal` 0.18.2 (mic everywhere; Windows loopback), `cidre` 0.30.1 (macOS Core Audio process tap), `libpulse-binding` 2.30.1 (Linux monitor source), `opus` 0.4.0 (libopus binding), `ogg` 0.9.2, `rubato` 5.1.0 (resample to 48 kHz), `interprocess` 2.4.11 (host↔app local socket), `dirs` 7.0.0 (Desktop dir), `reqwest` 0.13.5 (HTTP client for uploads; `default-features = false`, features `blocking`, `rustls-tls`, `json`; MIT OR Apache-2.0, released 2026-09-08 per crates.io), Tauri plugins single-instance 2.5.5 / notification 2.8.1. No launch-at-login (`tauri-plugin-autostart` removed — unused, YAGNI). Settings window: vanilla TS + Vite, pnpm.
+- Desktop (greenfield, Rust + TS): Tauri 2.13.0, `cpal` 0.18.2 (mic everywhere; Windows loopback), `cidre` 0.30.1 (macOS Core Audio process tap), `libpulse-binding` 2.30.1 (Linux monitor source), `opus` 0.4.0 (libopus binding), `ogg` 0.9.2, `rubato` 5.1.0 (resample to 48 kHz), `interprocess` 2.4.11 (host↔app local socket), `dirs` 7.0.0 (Desktop dir), `reqwest` 0.13.5 (HTTP client for uploads; `default-features = false`, features `blocking`, `rustls`, `json`; MIT OR Apache-2.0, released 2026-09-08 per crates.io), Tauri plugins single-instance 2.5.5 / notification 2.8.1. No launch-at-login (`tauri-plugin-autostart` removed — unused, YAGNI). Settings window: vanilla TS + Vite, pnpm.
 - Extension: TypeScript MV3, Vite build, vitest + jsdom for parsers, Biome, pnpm.
 - stack-defaults conformance: follows stack-defaults where a layer exists (pnpm + TypeScript, Vitest, Biome). Deviations: `UI framework → vanilla TS instead of Next.js App Router because a 2-screen Tauri webview (settings, consent) needs no router, RSC or server`; `client state → none instead of Zustand/TanStack Query because the webview has 2 forms and no server data`; `boundary validation → serde deny_unknown_fields instead of Zod because the extension→app boundary terminates in Rust`.
 - bruhaOS: brownfield — matches installed stack (Next.js 16.3.8, React 19, Prisma types + hand-written SQL, zod, vitest, Biome, pnpm).
@@ -89,7 +92,7 @@ design_loadout: [frontend-design-spatial-design, frontend-design-interaction-des
 - A12 Meet DOM selectors (call_end icon, captions region `div[role="region"][tabindex="0"]`) are fragile and unverified against a live 2026-12 Meet — Task 15 adds real saved HTML from Nayu before Task 20.
 - A13 `createUpload` mints a signed upload URL without upsert (`storage.ts:46-52`); Storage refuses a second upload to an existing object path, so every retry after a wrong-size upload goes through a repeat create that removes the object first (Task 7).
 - Model Constraints: N/A — no model call.
-- Native Modules: `opus` (via `audiopus_sys`, C, needs cmake + cc), `libpulse` (system lib), `cidre` (macOS frameworks), Tauri (webkit2gtk on Linux). PC3: Rust missing (`command -v rustc` → nothing, 2026-12-01); C toolchain and dev libs checked in Task 1.
+- Native Modules: `opus` (via `opusic-sys` 0.7.9, builds libopus from source, needs cmake + cc — Task 1 spike), `libpulse` (system lib), `cidre` (macOS frameworks), Tauri (webkit2gtk on Linux). PC3: Rust missing (`command -v rustc` → nothing, 2026-12-01); C toolchain and dev libs checked in Task 1.
 - Source State Verification: bruhaOS files read 2026-12-01 on the `main` worktree (`877a7ba`): `storage.ts`, `bucket.ts`, `mcp/auth.ts`, `mcp/staffKey.ts`, `mcpKeyOps.ts:1-95`, `libraryOps.ts:60-134`, `team-files/[id]/route.ts`, `proxy.ts:100-161`, `hosts.ts:34,121-123,167`, `auth/staff.ts:179-191,218-220`, `auth/devBypass.ts:27-43`, `scripts/bucket-config.mjs`, `scripts/local-stack.sh:163-219`, `db/migrations/0030_mcp_keys.sql`, `SavedDataGuard.tsx`. Stale assumptions found: none.
 
 **External Verification Resources:**
@@ -406,6 +409,17 @@ Repo `bruhaOS` (new worktree, branch `feat/1175-recordings` from `main` — Depe
 | 18 | Local end-to-end and contract pass on PC3 | pending | — | — |
 | 19 | DESIGN.md reconcile, README and install docs | pending | — | — |
 | 20 | Runtime Verification (operator) — live Meet recording | pending | — | — |
+
+### Execution amendments (Opera, 2026-12-02)
+
+**E1 — Linux build and test run inside a Docker image, not on the PC3 host.** Operator decision (hub, 2026-12-02): "apt is OFF: PC3's nayu user cannot sudo (by design). Nayu chose: build and test the Linux recorder inside a Docker image (nayu is in the docker group). Put the Dockerfile in-tree (Tauri deps + libpulse-dev + pulseaudio/pulseaudio-utils inside the image; run a PulseAudio null-sink inside the container for audio tests). Do NOT use Docker to gain root on the host (no host mounts of /, /etc or the docker socket into containers, no --privileged). Nothing gets installed on PC3. GitHub Actions still builds the release." Replaces A2's apt route and Task 1's apt line.
+- Files (created in Task 11): `docker/linux-build.Dockerfile` (Ubuntu base; `libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libpulse-dev libxdo-dev libssl-dev pulseaudio pulseaudio-utils cmake build-essential pkg-config ffmpeg xvfb curl`; rustup stable; node + pnpm; a non-root user whose UID/GID come from build args) and `scripts/docker-run.sh` (builds/tags `bruha-recorder-build` and runs one command in it).
+- Run rules: `--user $(id -u):$(id -g)`; mount ONLY the recorder worktree (read-write) plus named volumes for the cargo registry/target cache; never mount `/`, `/etc`, `/var/run/docker.sock` or `$HOME`; never `--privileged`, never `--cap-add`; `--network host` only for Task 18 (to reach the local bruhaOS stack on 127.0.0.1); `--rm`.
+- Audio tests: inside the container start `pulseaudio --daemonize=yes --exit-idle-time=-1 --system=false`, `pactl load-module module-null-sink sink_name=rec_test`, `pactl set-default-sink rec_test`.
+- Host vs container: crates that need no system libs (`recorder-core`, `recorder-cli` without the `capture` system backends, `native-host`, the extension, bruhaOS) keep building on the host. Anything linking `libpulse-binding` or Tauri (`capture` on Linux, `app/src-tauri`, `recorder-cli record --system`) builds and tests via `scripts/docker-run.sh`. Every Verification line below that says "on PC3" for those crates means "in the Docker image on PC3".
+- GUI checks in the image use `xvfb-run`; the native tray is still verified by the operator in Task 20.
+
+**E2 — spike corrections applied (Task 1):** `reqwest` features `blocking`, `rustls`, `json`; `opus` links `opusic-sys`; keystore = `keyring-core` + per-target native stores + 0600 file fallback (Task 13 step 6).
 
 ---
 
@@ -752,7 +766,7 @@ Verdict: PASS. Facts for Task 2/11: (a) `opus` 0.4.0 links `opusic-sys` 0.7.9, w
 
 **Step 6: `keyring`.** crates.io API: `keyring` 4.2.0, released 2026-08-29, licence `MIT OR Apache-2.0`, 44.9 M downloads, repo `open-source-cooperative/keyring-rs`, not yanked; maintained (4.1.4 to 4.2.0 within 2026-07-06 to 2026-08-29). Version 4 is a thin wrapper over `keyring-core` plus separate store crates; the default (v1) feature keeps the old `Entry` API. Store/read on PC3 (`Entry::new("bruha-spike-1175", "recorder-key")`) → `keyring Entry::new FAILED: NoDefaultStore` (headless WSL, no Secret Service/D-Bus: expected). Decision: **use `keyring` on macOS and Windows with a 0600 file fallback when no backend exists (always on Linux without a Secret Service, which includes PC3).** Prefer `keyring-core` + `apple-native-keyring-store` + `windows-native-keyring-store` (per-target dependencies) over the `keyring` v1 feature, so the Linux build does not pull `zbus`/`secret-service` for a path that falls back to the file anyway. The fallback file lives in the app config dir, mode 0600, created with that mode (not chmod after write), holds only the recorder key.
 
-**Step 7: advisories.** `cargo install cargo-audit --locked` → cargo-audit 0.23.0 (1 m 10 s; this build also compiled `reqwest` 0.13.5 from source with its own TLS features). Scratch lockfile with every Tech Stack crate pinned exactly (`tauri` 2.13.0 + `tray-icon`, `tauri-plugin-single-instance` 2.5.5, `tauri-plugin-notification` 2.8.1, `cpal` 0.18.2, `cidre` 0.30.1, `libpulse-binding` 2.30.1, `opus` 0.4.0, `ogg` 0.9.2, `rubato` 5.1.0, `interprocess` 2.4.11, `dirs` 7.0.0, `reqwest` 0.13.5, `keyring` 4.2.0): 554 packages locked. First attempt failed: **`reqwest` 0.13.5 has no feature `rustls-tls`** (`help: available features: ... blocking, json, rustls, rustls-no-provider, native-tls ...`). The lockfile resolved with `features = ["blocking", "rustls", "json"]`. `cargo audit --file Cargo.lock` against 1594 advisories (RustSec DB fetched 2026-12-02): **0 vulnerabilities, 0 critical/high.** 4 warnings, all "unmaintained", no fixed upgrade exists:
+**Step 7: advisories.** `cargo install cargo-audit --locked` → cargo-audit 0.23.0 (1 m 10 s; this build also compiled `reqwest` 0.13.5 from source with its own TLS features). Scratch lockfile with every Tech Stack crate pinned exactly (`tauri` 2.13.0 + `tray-icon`, `tauri-plugin-single-instance` 2.5.5, `tauri-plugin-notification` 2.8.1, `cpal` 0.18.2, `cidre` 0.30.1, `libpulse-binding` 2.30.1, `opus` 0.4.0, `ogg` 0.9.2, `rubato` 5.1.0, `interprocess` 2.4.11, `dirs` 7.0.0, `reqwest` 0.13.5, `keyring` 4.2.0): 554 packages locked. First attempt failed: **`reqwest` 0.13.5 has no feature `rustls`** (`help: available features: ... blocking, json, rustls, rustls-no-provider, native-tls ...`). The lockfile resolved with `features = ["blocking", "rustls", "json"]`. `cargo audit --file Cargo.lock` against 1594 advisories (RustSec DB fetched 2026-12-02): **0 vulnerabilities, 0 critical/high.** 4 warnings, all "unmaintained", no fixed upgrade exists:
 - `chrono` 0.4.45, RUSTSEC-2026-0543 (target-gated, not in the Linux dependency tree; reached on another OS target)
 - `zbus_names` 4.3.5, RUSTSEC-2026-0371
 - `zvariant` 5.15.1, RUSTSEC-2026-0370
@@ -760,7 +774,7 @@ Verdict: PASS. Facts for Task 2/11: (a) `opus` 0.4.0 links `opusic-sys` 0.7.9, w
 
 `cargo tree -i zvariant` shows the zbus 5 family comes in through `tauri-plugin-notification` 2.8.1 and `tauri-plugin-single-instance` 2.5.5 (and `keyring`'s Secret Service store), so dropping `keyring`'s Linux store does not remove them. Verdict: no BLOCKED. Unmaintained-only warnings are accepted and listed here; Task 19's `cargo audit` release-checklist step should expect these four IDs.
 
-**Plan corrections found (for Opera, as PLAN_AMENDMENTs in the completion return):** (1) Tech Stack line 26: `reqwest` features must be `blocking`, `rustls`, `json` (not `rustls-tls`); Task 16 affected. (2) Native Modules line 92: `opus` links `opusic-sys`, not `audiopus_sys`. (3) Task 1 step 6 decision recorded above (per-target store crates, file fallback on Linux).
+**Plan corrections found (for Opera, as PLAN_AMENDMENTs in the completion return):** (1) Tech Stack line 26: `reqwest` features must be `blocking`, `rustls`, `json` (not `rustls`); Task 16 affected. (2) Native Modules line 92: `opus` links `opusic-sys`, not `audiopus_sys`. (3) Task 1 step 6 decision recorded above (per-target store crates, file fallback on Linux).
 
 **Verdicts by step:** 1 PASS · 2 deps missing (line recorded, amended no-BLOCK) · 3 PASS · 4 PASS · 5 PASS · 6 decided · 7 PASS (0 vulnerabilities).
 
@@ -1027,8 +1041,9 @@ Verdict: PASS. Facts for Task 2/11: (a) `opus` 0.4.0 links `opusic-sys` 0.7.9, w
 
 **Repo / branch:** `bruha-meeting-recorder` / `worktree-spoke-1175-meeting-recorder`
 **Purpose:** Real audio sources behind one trait; Linux system audio via the PulseAudio monitor of the default sink; a per-track aligner that keeps each track wall-clock aligned. Depends on decision: D10 (lean A).
-**Preconditions:** Task 3 committed; Linux deps present (Task 1).
+**Preconditions:** Task 3 committed; Docker available to `nayu` (E1). No host apt installs.
 **Files:**
+- Create: `docker/linux-build.Dockerfile`, `scripts/docker-run.sh` (per E1; `cargo test -p capture` and the step-6 loopback run through `scripts/docker-run.sh`)
 - Create: `crates/capture/Cargo.toml`, `crates/capture/src/lib.rs`, `crates/capture/src/align.rs`, `crates/capture/src/mic.rs`, `crates/capture/src/linux.rs`, `crates/capture/src/silence.rs`
 - Modify: `crates/recorder-cli/src/main.rs` (`record --mic --system --secs N`), `Cargo.toml`
 **Interfaces:**
@@ -1040,7 +1055,7 @@ Verdict: PASS. Facts for Task 2/11: (a) `opus` 0.4.0 links `opusic-sys` 0.7.9, w
 - [ ] 3. Bounded channel; overflow drops the oldest block and increments `overruns`; the aligner fills the dropped span with silence.
 - [ ] 4. TDD `align.rs` with synthetic blocks and injected instants: continuous blocks → output length = elapsed × 48000; **one block dropped mid-stream → same total duration as without the drop** (the gap becomes zeros); a 3 s period with no blocks (idle loopback) → 3 s of zeros at the next block; pause 2 s → paused span excluded; `finish` pads to stop time.
 - [ ] 5. TDD `silence.rs` (31 s of zeros → one alert; 62 s of zeros → still one alert; −40 dBFS noise → none) and the downmix/resample helpers with synthetic buffers.
-- [ ] 6. Loopback on PC3 (Depends on decision: D7 lean; needs a running PulseAudio or pipewire-pulse): load `module-null-sink`, set it default, play a 660 Hz tone into it, run `recorder-cli record --system --secs 5`; `ffprobe` → 4.9–5.1 s; `ffmpeg -i <file> -af astats -f null -` mean level > −40 dB. If no audio server can run on PC3, write `UNVERIFIED — no PulseAudio on PC3` and keep the unit tests.
+- [ ] 6. Loopback in the Docker image on PC3 (E1; PulseAudio daemon started inside the container): load `module-null-sink`, set it default, play a 660 Hz tone into it, run `recorder-cli record --system --secs 5`; `ffprobe` → 4.9–5.1 s; `ffmpeg -i <file> -af astats -f null -` mean level > −40 dB. If no audio server can run on PC3, write `UNVERIFIED — no PulseAudio on PC3` and keep the unit tests.
 - [ ] 7. Commit.
 **Verification:**
 - [ ] proof: unit — `cargo test -p capture` passes (≥ 11 aligner/silence/resample tests).
@@ -1061,7 +1076,7 @@ Verdict: PASS. Facts for Task 2/11: (a) `opus` 0.4.0 links `opusic-sys` 0.7.9, w
 **Steps:**
 - [ ] 1. macOS: `cidre` Core Audio tap (`CATapDescription` global, excluding self) → aggregate device containing the tap → IO proc → channel. Needs `NSAudioCaptureUsageDescription` in `app/src-tauri/Info.plist` (created in Task 13). Silence detector wired (A8).
 - [ ] 2. Windows: cpal default output device → `build_input_stream` (loopback); fall back to `wasapi` loopback if cpal refuses; record which path works.
-- [ ] 3. Compile proof: the CI `test` job (D7 A); without CI, `cargo check --target x86_64-pc-windows-gnu -p capture` on PC3 (install the target; mingw only if the hub approves) and mark macOS compile UNVERIFIED until the Mac.
+- [ ] 3. Compile proof: the CI `test` job (D7 A); without CI, `cargo check --target x86_64-pc-windows-gnu -p capture` in the Docker image (E1; add the target and `gcc-mingw-w64-x86-64` to the image, never to the host) and mark macOS compile UNVERIFIED until the Mac.
 - [ ] 4. Smoke on each OS available: `recorder-cli record --system --secs 5` while audio plays (and once with 3 s of silence in the middle → duration still 4.9–5.1 s); otherwise write `UNVERIFIED — no <OS> machine` in the completion.
 - [ ] 5. Commit.
 **Verification:**
@@ -1088,7 +1103,7 @@ Verdict: PASS. Facts for Task 2/11: (a) `opus` 0.4.0 links `opusic-sys` 0.7.9, w
 - [ ] 3. Engine Start sequence, in this order: create the folder (`dirs::desktop_dir()` + `Meeting Recordings` → `unique_dir`) → write manifest `Recording`. If either write fails (e.g. macOS Desktop permission denied), refuse the start: state back to Idle, notification "Couldn't save to the Desktop. Recording did not start.", tray error "⚠ Can't save to the Desktop", error log — capture never starts. Only after both writes succeed: mic + system sources → aligners → encoders. Manual Start calls `manual_start`: the title is the most recently reported Meet title from an open meeting tab, else "Meeting"; the session binds via `ActiveMeets::bind_for_manual` and any warning goes into the manifest. Pause/Resume each rewrite the manifest atomically with the updated `pauses`. Stop → `aligner.finish(stop)` per track, finish encoders, `SpeakerLog::finish` (no files at 0 events), manifest `Complete` → `on_stopped`. Quit while recording → Stop path bounded to 5 s. Silence alert → one notification per recording + manifest warning.
 - [ ] 4. Consent window per D4 A (checkbox required; `ack_consent` sets `consent_acknowledged`); settings window per Output Artifact; `Info.plist` with `NSAudioCaptureUsageDescription` = "Bruha Recorder records the meeting audio you hear so it can be saved and transcribed.", `NSMicrophoneUsageDescription` = "Bruha Recorder records your microphone as a separate track." and `NSDesktopFolderUsageDescription` = "Bruha Recorder saves your recordings to the Desktop."
 - [ ] 5. Recovery scan on launch, for each manifest with `status: Recording`: `duration_ms` = `duration_from_ogg` of the mic track's parts (the meeting track if the mic track failed); `ended_at` = `started_at` + `duration_ms` + the sum of the recorded pauses (an open pause is closed at its start); write `ended_at`, `duration_ms`, `status: Interrupted` and warning `"recovered after a crash"` atomically; add an EOS page to a part that lacks one; only then call `on_stopped` to enqueue.
-- [ ] 6. Keystore per Task 1's decision.
+- [ ] 6. Keystore per Task 1's decision (amended 2026-12-02 from the spike): per-target deps `keyring-core` + `apple-native-keyring-store` (macOS) + `windows-native-keyring-store` (Windows); Linux and any `NoDefaultStore` → a 0600 file created with that mode. Do not use `keyring`'s v1 default feature (it pulls zbus on Linux).
 - [ ] 7. `usage.rs`: 30 daily buckets, atomic `usage.json`, eviction inside `record()`.
 - [ ] 8. Establish recorder `DESIGN.md`; `npx @google/design.md lint DESIGN.md`.
 - [ ] 9. Rust tests:
@@ -1099,7 +1114,7 @@ Verdict: PASS. Facts for Task 2/11: (a) `opus` 0.4.0 links `opusic-sys` 0.7.9, w
 - [ ] 10. Commit.
 **Verification:**
 - [ ] proof: unit — `cargo test --workspace` passes; reported count up by ≥ 18.
-- [ ] proof: integration — `pnpm --filter app tauri build --debug` exits 0 on PC3 (needs A2; else BLOCKED per Task 1).
+- [ ] proof: integration — `pnpm --filter app tauri build --debug` exits 0 in the Docker image on PC3 (E1).
 - [ ] proof: app-level — the consent and settings HTML pages served by `pnpm --filter app dev` (Vite) screenshotted at 420×560 with the ui-visual-review Playwright and read; the native tray itself is verified by the operator in Task 20 (PC3 has no display).
 - [ ] proof: unit — `npx @google/design.md lint DESIGN.md` exit 0.
 **Postconditions:** a runnable tray app records to the Desktop with manual control, refuses to start without consent or a writable Desktop, and recovers interrupted recordings.
@@ -1136,7 +1151,7 @@ Verdict: PASS. Facts for Task 2/11: (a) `opus` 0.4.0 links `opusic-sys` 0.7.9, w
 - [ ] proof: unit — `cargo test -p native-host` passes (codec, ID mapping, manifest JSON and path per OS, `host_path_beside` for a Unix and a Windows path); `cargo test -p recorder-core liveness` passes (≥ 3 cases).
 - [ ] proof: integration — the step-6 test passes.
 - [ ] proof: integration — on PC3 `bruha-recorder-host --install` writes the Linux manifest; `jq .allowed_origins ~/.config/google-chrome/NativeMessagingHosts/com.bruha.recorder.json` shows exactly one origin.
-- [ ] proof: integration — `pnpm --filter app tauri build --debug` on PC3 exits 0 and the built app directory contains `bruha-recorder-host` beside the app executable (`ls` output pasted); after launching that build once, the manifest's `path` equals that file (`jq -r .path …`).
+- [ ] proof: integration — `pnpm --filter app tauri build --debug` in the Docker image on PC3 (E1) exits 0 and the built app directory contains `bruha-recorder-host` beside the app executable (`ls` output pasted); after launching that build once in the image under `xvfb-run`, the manifest's `path` equals that file (`jq -r .path …`).
 - [ ] proof: integration — `build.yml` bundle job green on all three OSes (run URL), or the D7 skip reason recorded.
 **Postconditions:** an extension with the fixed ID drives the app; a Meet-started recording cannot outlive Chrome by more than 30 s; installers carry the host.
 
@@ -1170,7 +1185,7 @@ Verdict: PASS. Facts for Task 2/11: (a) `opus` 0.4.0 links `opusic-sys` 0.7.9, w
 **Preconditions:** Tasks 7 and 13 committed; the bruhaOS local stack is up (step 1 measures a real Storage response).
 **Files:**
 - Create: `crates/recorder-core/src/upload.rs` (queue, classify, backoff, body builder and the HTTP worker)
-- Modify: `crates/recorder-core/Cargo.toml` (adds `reqwest` 0.13.5, `default-features = false`, features `blocking`, `rustls-tls`, `json` — the version Task 1's `cargo audit` covered; and `[features] contract-test = []`, off by default)
+- Modify: `crates/recorder-core/Cargo.toml` (adds `reqwest` 0.13.5, `default-features = false`, features `blocking`, `rustls`, `json` — the version Task 1's `cargo audit` covered; and `[features] contract-test = []`, off by default)
 - Create: `app/src-tauri/src/uploader.rs` (thin wrapper: a background thread that calls the core worker and maps progress to the tray)
 - Modify: `app/src-tauri/src/engine.rs` (set `on_stopped` → enqueue)
 **Interfaces:**
@@ -1217,6 +1232,7 @@ Verdict: PASS. Facts for Task 2/11: (a) `opus` 0.4.0 links `opusic-sys` 0.7.9, w
 ## Task 18: Local end-to-end and contract pass on PC3
 
 **Repo / branch:** `bruha-meeting-recorder` / `worktree-spoke-1175-meeting-recorder` (scripts and tests); bruhaOS local stack (no bruhaOS commit)
+**Build note (E1):** if `recorder-cli` links `libpulse-binding` on Linux, run its `record`/`upload` commands and the `contract_local` test via `scripts/docker-run.sh` with `--network host` (only this task may use host networking); the Playwright script and the bruhaOS stack stay on the host.
 **Purpose:** Prove recorder → upload → Recordings page → download on the local stack, with authorisation, and drive the shared worker through the retry contract against the real stack, without a live Meet.
 **Preconditions:** Tasks 9, 10, 16, 17 done; local stack up; two bruhaOS dev servers: the staff bypass server on 3201 per the os-staff manifest, and a server on 3202 started WITHOUT `DEV_AUTH_BYPASS_STAFF` (for the signed-out check — the bypass signs in every `.localhost` request, `devBypass.ts:27-43`).
 **Files:**
@@ -1292,7 +1308,7 @@ Task numbers below are post-revision (Revision B2 inserted Task 10; former Tasks
 | Q2 | Create resets `failed` files to `pending` with fresh URLs (offline > 24 h) | decided: repeat create resets `failed` → `pending`, re-checks each non-ready object with `readHead` (right size → `ready`, wrong size → removed), returns URLs for the rest — recorded in Task 7 (Produces + step 6 test-pg case + step 5 unit case) and Task 16 (step 3, Consumes). Ruled-Out: clear (no TUS; same single-PUT parts) |
 | Q3 | What an expired signed upload PUT returns; classify it | decided: Task 16 step 1 measures a tampered-token PUT on the local stack (true 2 h expiry UNMEASURED unless an old URL is at hand, rechecked in Task 18 step 6); `classify` treats Put 403, and Put 400 with `jwt`/`exp`/`signature` in the body, as RefreshUrls, with test cases — recorded in Task 16 (Produces, steps 1–2, 4); Resilience & Retry line (b) updated. Ruled-Out: clear |
 | Q4 | Bundle the host through `bundle.externalBin`, resolve `host_path` at runtime, finish build.yml's bundle step in the task that lands it | decided: Task 14 adds `externalBin`, `scripts/build-host.mjs` (target-triple names), `install::host_path_beside(current_exe())`, the `bundle` job in `build.yml`, and `.gitignore` for `app/src-tauri/binaries/`, all in its Files with verification. Ruled-Out: clear |
-| Q5 | HTTP worker in recorder-core behind a progress callback; app wrapper thin; CLI uses the same worker; pin and audit the HTTP crate | decided: `upload::run_once(…, progress)` + `http_client` in `recorder-core`, `reqwest` 0.13.5 (`default-features = false`, `blocking`, `rustls-tls`, `json`; MIT OR Apache-2.0 per crates.io 2026-12-01), app `uploader.rs` only threads + maps to the tray (`rg reqwest uploader.rs` must exit 1) — recorded in Task 16 and Task 18 (CLI `upload` uses `run_once`). Ruled-Out: clear |
+| Q5 | HTTP worker in recorder-core behind a progress callback; app wrapper thin; CLI uses the same worker; pin and audit the HTTP crate | decided: `upload::run_once(…, progress)` + `http_client` in `recorder-core`, `reqwest` 0.13.5 (`default-features = false`, `blocking`, `rustls`, `json`; MIT OR Apache-2.0 per crates.io 2026-12-01), app `uploader.rs` only threads + maps to the tray (`rg reqwest uploader.rs` must exit 1) — recorded in Task 16 and Task 18 (CLI `upload` uses `run_once`). Ruled-Out: clear |
 | Q6 | Interrupted recordings: duration from last Ogg granule; ended_at = started_at + duration + pauses; write both before enqueue | decided: `recovery::duration_from_ogg`, `ended_at` formula with an open pause closed at its start, manifest written `Interrupted` before `on_stopped` — recorded in Task 13 (Produces, step 5, step 9 test) and Task 16 (worker refuses a manifest without `ended_at`). Ruled-Out: clear |
 | Q7 | Sidecar events only in Recording, at `clock.elapsed_ms`, only from the recorded session; manual recording uses the single active Meet session | decided: `state::accept_speaker_event` + `ActiveMeets::bind_for_manual` — recorded in Task 3 (Produces, steps 2–3) and Task 14 (step 2 mapping). Ruled-Out: clear |
 | Q8 | Manual-start title = latest Meet title from an open meeting tab, else "Meeting"; no text entry | decided: `engine::Engine::manual_start` uses `ActiveMeets::latest_title()` — recorded in Task 13 (Produces, step 3, step 9 test). Ruled-Out: clear |
