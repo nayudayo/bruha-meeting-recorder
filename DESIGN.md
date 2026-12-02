@@ -152,7 +152,7 @@ components:
 
 ## Overview
 
-Two windows, 420 x 560 px, each one column: the first-run consent screen ("Before you record") and Settings. They inherit `bruhaOS/web/DESIGN.md` (decision D9 A: tokens, faces and monochrome chrome come from bruhaOS), so a person who uses bruhaOS recognises the recorder at once. The tray menu is native text and has no look of its own: the operating system draws it. The tray icon is a plain microphone; red appears only on the recording icon, the one place colour means "live".
+Two windows, 420 x 560 px, each one column: the first-run consent screen ("Before you record") and Settings. They inherit `bruhaOS/web/DESIGN.md` (decision D9 A: tokens, faces and monochrome chrome come from bruhaOS), so a person who uses bruhaOS recognises the recorder at once. The tray menu and the desktop notices are native text and have no look of their own: the operating system draws them. The tray icon is a plain microphone; red appears only on the recording icon, the one place colour means "live".
 
 ## Colors
 
@@ -178,18 +178,24 @@ Fields and the checkbox row use the 10 px radius; buttons and the Off | On pair 
 
 - **Button**: ink fill, one per window, full width. Disabled uses `aria-disabled` and half opacity so the reason stays readable under it. Busy keeps its label and shows a small ring; a second press does nothing.
 - **Field**: white (sheet) fill, 1 px control edge, 48 px tall. Invalid adds the danger border and a wash, and an error line below it.
-- **Off | On**: two buttons with `aria-pressed`, never a slider. Meet auto-start defaults to Off.
-- **Key row**: the saved key shows as `bos_rec_` plus dots with a ghost "Replace" button.
+- **Off | On**: two buttons with `aria-pressed`, never a slider. The consent window has one pair (Meet auto-start, default Off). Settings has two: Meet auto-start (default Off) and "Upload after recording" (default On). The pressed button is ink on ground, inverted.
+- **Key row**: the saved key shows as `bos_rec_` plus dots with a ghost "Replace" button. When the saved key cannot be read, the row keeps its place and an error line (`role="alert"`, danger text) sits under it; the key field then shows so a new key can be pasted. A key the server refuses shows the same error line under the field, with the danger border and wash on it.
+- **Address field**: unset by default. The hint under it ("Recordings wait on this computer until this is set") is fine print, not an error. A rejected address puts the error line under the field and focuses it.
+- **Extension status**: a status glyph and one line. A filled disc with "Connected", or a ring with "Not connected — load the extension, then reopen Chrome". Shape carries the state; the text colour does not change.
+- **Saved**: a filled disc and "Saved" in the footer under the button, announced with `role="status"`.
+- **Consent fields**: on the consent window the address and the key are optional, labelled "(optional)" in `ink-3`. The checkbox row is required and gates the one button.
+- **Notices**: desktop notifications are plain sentences, one per event, in `app/src-tauri/src/engine.rs` (`Note::text`). They name the fix when there is one ("Couldn't save to the Desktop. Recording did not start.", "Meeting audio is silent — check System Audio Recording permission."). Windows say "Windows Settings › Privacy"; macOS says "System Settings".
 
 ## Do's and Don'ts
 
 - Do keep one primary action per window and say why it is disabled.
 - Do show state as a shape or as inverted ink, never as a new colour.
 - Don't add shadows, gradients or a second accent.
-- Don't put the tray menu's wording in a window, or the reverse: the menu copy lives in `app/src-tauri/src/tray.rs`.
+- Don't put the tray menu's wording in a window, or the reverse: the menu copy lives in `app/src-tauri/src/tray.rs`, the notice copy in `engine.rs`.
 
 ## Decisions Log
 
 - 2026-12-02, D9 A: inherit the bruhaOS look. Approved with the preview ("Go on leans").
 - 2026-12-02: Meet auto-start is an Off | On button pair, not a slider (preview approval).
 - 2026-12-02: the window is drawn at 420 x 560 in the Vite dev server (grey table behind it) so review screenshots show the real window size.
+- 2026-12-03, reconcile (Task 19): Settings carries a second Off | On pair ("Upload after recording", default On) and an extension status glyph. Both were added after the preview and follow the same rules. The key row shows read and refusal errors under it. Notices are native text and live in `engine.rs`.

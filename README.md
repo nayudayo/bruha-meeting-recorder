@@ -1,1 +1,214 @@
-# bruha-meeting-recorder
+# Bruha Recorder
+
+A small tray app that records your Google Meet calls on your own computer and sends the audio to bruhaOS. It saves two tracks, your mic and everything else you hear, plus a log of who spoke when. It doesn't transcribe anything. A person or another tool does that later, from the files.
+
+It has three parts:
+
+- **The app** (Tauri, Rust): the tray icon, the two small windows, the recorder and the uploader.
+- **The Chrome extension**: sees you join or leave a Meet call and reads speaker names from Meet's captions.
+- **The native host** (`bruha-recorder-host`): a tiny helper Chrome starts so the extension can talk to the app. It ships inside the app.
+
+The bruhaOS side (Recordings page, recorder keys, upload API) lives in the bruhaOS repo, branch `feat/1175-recordings`.
+
+## Build
+
+The installers come from GitHub Actions, not from your machine. The repo is private: https://github.com/nayudayo/bruha-meeting-recorder
+
+Every push runs `.github/workflows/build.yml`. It has two jobs, `test` and `bundle`, and each runs on macos-15, windows-latest and ubuntu-22.04. That's six jobs. When they're green, the run has these artifacts:
+
+| Artifact | What's in it |
+|---|---|
+| `installers-macos-15` | `.dmg` |
+| `installers-windows-latest` | `.msi` and an NSIS `.exe` |
+| `installers-ubuntu-22.04` | `.deb`, `.rpm` and an `.AppImage` |
+| `chrome-extension` | the built extension (the `extension/dist` folder) |
+
+macos-15 is the CI image, not the minimum. The app needs macOS 14.2 or newer to run. GitHub no longer offers a macos-14 runner.
+
+**Linux build and tests on a dev box.** Nothing gets installed on the host. Everything runs in a Docker image (`bruha-recorder-build`) that mounts only this folder:
+
+```
+scripts/docker-run.sh -- cargo test -p recorder-core
+scripts/docker-run.sh --audio -- cargo test -p capture --features mic,system
+```
+
+`--audio` starts a PulseAudio null sink first, for the capture tests. The first run builds the image, which takes a while.
+
+The extension builds on the host with `pnpm`: `pnpm install`, then `pnpm --filter extension build` and `pnpm --filter extension test`.
+
+## Install
+
+The installers are unsigned (decision D5 A), so each OS warns you once.
+
+**macOS.** Open the `.dmg` and drag the app to Applications. Then open it. macOS refuses. Go to System Settings › Privacy & Security, find the line saying Bruha Recorder was blocked, and click Open Anyway. Expect the permission prompts to come back after every new build, because an unsigned app has no stable identity.
+
+**Windows.** Run the `.msi` or the `.exe`. SmartScreen says it protected your PC: click More info, then Run anyway.
+
+**Linux.** Install the `.deb` or `.rpm`, or make the `.AppImage` executable and run it. The AppImage copies its Chrome host to `<data_local_dir>/com.bruha.recorder/bin/bruha-recorder-host` and registers that copy, so the host still works after you move or delete the AppImage.
+
+**The Chrome extension.**
+
+1. Download the `chrome-extension` artifact and unzip it. (Or use `extension/dist` after `pnpm --filter extension build`.)
+2. Open `chrome://extensions` and turn on Developer mode.
+3. Click Load unpacked and pick that folder.
+
+The extension ID is fixed: `hhjceofonkobgnihicmianokbnddcgcf`. The manifest carries a public key that pins it, and the host only talks to that ID. If Chrome shows a different ID, something is wrong with the folder you loaded.
+
+The private signing key lives on PC3 at `/Users/nayu/.config/bruha-recorder/extension-key.pem` (mode 0600). It's not in the repo and never will be. You only need it to pack a `.crx`. Loading unpacked doesn't.
+
+The app writes the Chrome native host manifest every time it starts, so there's no separate step. It goes to:
+
+- macOS: `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.bruha.recorder.json`
+- Linux: `~/.config/google-chrome/NativeMessagingHosts/com.bruha.recorder.json`
+- Windows: a file under `%LOCALAPPDATA%\com.bruha.recorder\NativeMessagingHosts`, registered in `HKCU\Software\Google\Chrome\NativeMessagingHosts\com.bruha.recorder`
+
+After the first launch, restart Chrome. Chrome only reads host manifests when it starts.
+
+## First run
+
+The first time the app opens, you get one window, "Before you record".
+
+1. Tick "I will tell participants before recording". It's required. Until it's ticked, the app refuses to start any recording. You're responsible for telling everyone in the call. Under the Data Privacy Act, recordings of people's voices are personal data.
+2. Choose Meet auto-start, Off or On. It's Off by default. On means a recording starts when you join a Meet call. Off means you start it from the tray menu.
+3. Fill in the bruhaOS address and the recorder key. Both are optional here and neither has a default. Until both are set, recordings stay on your computer and wait.
+4. Click Continue.
+
+**The address.** It must be `https://`. `http://` is accepted only for `localhost`, `127.0.0.1` and hosts ending in `.localhost`.
+
+**The key.** Open the Recordings page in bruhaOS, click Connect a computer, give the computer a name and click Create. The key (it starts with `bos_rec_`) is shown once. Copy it into the app. You can't see it again, but you can revoke it from the same dialog and make a new one. Only the person who made a key can revoke it.
+
+You can change all of this later from Settings in the tray menu. Settings also has "Upload after recording" (On by default) and shows whether the Chrome extension is connected.
+
+Every recording start shows a notice: "Recording started — tell the people in the call." Nothing is posted into Meet.
+
+## Permissions
+
+Without one of these, that part fails and the app tells you.
+
+**macOS**
+
+- **System Audio Recording** (System Settings › Privacy & Security). This is how the app hears the other people in the call. Without it the meeting track is silent. The app watches for that: after 30 seconds of silence (quieter than −70 dBFS) it shows "Meeting audio is silent — check System Audio Recording permission."
+- **Microphone.** Without it there's no mic track, and the recording doesn't start.
+- **Desktop folder access** (System Settings › Privacy & Security › Files and Folders). Without it the app can't save, and shows "Couldn't save to the Desktop. Recording did not start."
+
+**Windows.** The same three things live under Windows Settings › Privacy: microphone, audio and file access. The app's notices point you there.
+
+**Linux.** There's no permission prompt. The app records through PulseAudio.
+
+## Captions
+
+Speaker names come from Meet's live captions. Turn captions on in the call (the CC button) and the extension reads who is speaking. It never reads the words.
+
+With captions off, you still get both audio tracks. You get no names file, and the Recordings page says "no speaker names" on that row.
+
+The names file holds names and times only (decision D13 A). It doesn't contain what anyone said. The words in Meet's captions are Meet's own speech-to-text, and this tool leaves them out on purpose. If that ever changes, this section has to change with it.
+
+## Files
+
+Each recording gets a folder on your Desktop, under Meeting Recordings, named by date, time and call title:
+
+```
+Desktop/Meeting Recordings/<date time title>/
+  <base> - mic.ogg
+  <base> - meeting.ogg          (a track past 40 MiB continues as "<base> - meeting part 2.ogg", and so on)
+  <base> - speakers.jsonl       who spoke when, one JSON line per event
+  <base> - speakers.vtt         the same, as WebVTT cues with the name only
+  <base> - recording.json       the manifest: ids, times, pauses, warnings
+```
+
+`mic.ogg` is your voice. `meeting.ogg` is everyone else. The two speaker files exist only when the extension sent names.
+
+**Desktop sync.** If iCloud Drive's Desktop & Documents, or OneDrive's Desktop backup, is on, these files sync to the cloud too. They're audio of other people, so turn that off for the Desktop if you don't want them there.
+
+The app keeps its own files under the identifier `com.bruha.recorder`:
+
+| What | Where |
+|---|---|
+| Settings | `<app_config_dir>/settings.json` |
+| Log | `<app_log_dir>/recorder.log` |
+| Usage counters | `<app_data_dir>/usage.json` |
+| Upload queue | `<app_data_dir>/upload-queue.json` |
+
+Those are Tauri's per-OS folders. On macOS, config and data are under `~/Library/Application Support/com.bruha.recorder` and the log is under `~/Library/Logs/com.bruha.recorder`. The tray menu has Open recordings folder and Open logs folder.
+
+The recorder key isn't in these files. It's in the OS keystore, with a 0600 file as the fallback when there's no keystore.
+
+## Live check against PC3
+
+This is what the operator runs to prove a real Meet call end to end (plan Task 20). The Mac records. PC3 runs the bruhaOS stack. An SSH tunnel joins them, so nothing is exposed on the network and the dev sign-in bypass keeps working.
+
+Every PC3 command here is the full `ssh` form, because that's how you reach PC3 from your own computer. Commands marked "Mac" run on your Mac. `ssh` and `lsof` are Mac commands.
+
+**1. Start PC3's side.** It's the shared local stack (Supabase project `bruha-776`): the database on port 55322 and the Storage API on 55321.
+
+```
+ssh -p 2222 nayu@100.68.143.122 'cd /Users/nayu/code/bruhaOS/.claude/worktrees/1175-recordings/web && BRUHA_LOCAL_STACK=1 bash scripts/local-stack.sh status'
+```
+
+If it isn't running, change `status` to `start`. Don't use `reset` unless you know nobody else is using the stack: it wipes the local database. The bruhaOS branch has to be at `bfa48d1` or newer, with migration 0032 applied and the `meeting-recordings` bucket in place.
+
+Then start the staff dev server on port 3201, signed in as staff2 through the dev bypass:
+
+```
+ssh -p 2222 nayu@100.68.143.122 'cd /Users/nayu/code/bruhaOS/.claude/worktrees/1175-recordings/web && DEV_AUTH_BYPASS_STAFF=staff2@example.test nohup pnpm exec next dev --hostname 127.0.0.1 --port 3201 > /tmp/bruhaos-3201.log 2>&1 < /dev/null &'
+```
+
+Next allows one dev server per project folder, so there's no second server on 3202. The signed-out check below uses a host name outside `.localhost` instead.
+
+These binaries exist on PC3: `pnpm`, `node`, `docker`, `supabase` and `git`. `cargo` doesn't, on purpose. Rust runs in the Docker image.
+
+**2. Check the Mac's ports are free.** (Mac)
+
+```
+lsof -iTCP:55321 -sTCP:LISTEN
+lsof -iTCP:3201 -sTCP:LISTEN
+```
+
+Both should print nothing. If something answers, stop it first.
+
+**3. Open the tunnel.** (Mac) Leave it running.
+
+```
+ssh -p 2222 -N -L 55321:127.0.0.1:55321 -L 3201:127.0.0.1:3201 nayu@100.68.143.122
+```
+
+The signed upload links point at `127.0.0.1:55321`, so that port has to reach PC3's Storage API from the Mac.
+
+**4. Point the app at it.** In Settings, set the bruhaOS address to `http://os.localhost:3201`. The app resolves `*.localhost` to `127.0.0.1` itself, and so does Chrome. Open `http://os.localhost:3201/recordings` in Chrome, click Connect a computer, and paste the new key into Settings.
+
+**5. Record.** Turn Meet auto-start On and captions on, then join a Meet call. Task 20 lists the five things to confirm: the recording starts within 5 seconds, pause and resume work from the tray, leaving the call saves the four kinds of file, the upload lands on the Recordings page, and at least three real Meet pages are saved into `extension/fixtures/`.
+
+For the signed-out check, on the Mac:
+
+```
+curl -s -o /dev/null -w '%{http_code}' -H 'Host: os.bruha.test' http://127.0.0.1:3201/recording-files/<id>/<fileId>
+```
+
+It should print `401`.
+
+**Re-running the automated pass.** `e2e/recordings-flow.mjs` runs the same path with a synthetic recording. Run it on PC3 with the stack and the 3201 server up and a built `recorder-cli`:
+
+```
+node e2e/recordings-flow.mjs
+```
+
+It reads these variables if you need to change them: `BRUHAOS_WEB_DIR`, `BRUHA_SERVER`, `RECORDER_CLI`, `BRUHA_NO_BYPASS_ADDR` and `BRUHA_NO_BYPASS_HOST`. It prints each step and ends with `E2E PASS`. The Rust contract test needs `recordingsSeed.mjs` first. Run it in its default mode before `--contract`, because the default mode deletes keys named `E2E %`.
+
+## Release checklist
+
+Before you hand a build to anyone:
+
+1. All six CI jobs are green on the commit you're shipping.
+2. `cargo audit --deny warnings` passes. CI runs it on the Linux leg. The known "unmaintained" advisories are listed with reasons in `.cargo/audit.toml`: `chrono` (RUSTSEC-2026-0543) and `zbus_names`, `zvariant` and `zvariant_derive`. Anything else fails the build.
+3. `pnpm audit` has nothing open.
+4. The bruhaOS side is live. The hub applies migration 0032 first. That's the revised file with `recording_files.pending_since`, on `feat/1175-recordings` at `bfa48d1` or newer. Then the operator creates the private `meeting-recordings` bucket: 50 MB limit, allowed types `audio/ogg`, `text/vtt`, `application/x-ndjson` and `application/json`. That needs Nayu's yes. `RECORDINGS_UPLOADS` defaults to on.
+5. The installers are unsigned, so the release note says so and links the Install section.
+
+## Known limits
+
+We haven't seen these work yet. The live check covers them, and until it does they're open:
+
+- Live audio capture on Windows, and the named pipe's access check with a second Windows user.
+- A real run of the AppImage.
+- Meet's real page structure. The extension's selectors are tested against synthetic fixtures (`extension/fixtures/*-synthetic.html`) until real pages are saved.
+- What Storage says when a signed upload link is used more than 2 hours after it was made.
