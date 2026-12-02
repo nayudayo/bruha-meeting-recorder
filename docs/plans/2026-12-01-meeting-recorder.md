@@ -383,9 +383,9 @@ Repo `bruhaOS` (new worktree, branch `feat/1175-recordings` from `main` — Depe
 ## Status
 
 **State:** in progress
-**Progress:** 14 of 20 tasks built (Tasks 12, 13 and 14 awaiting the Mac/Windows live check in Task 20)
+**Progress:** 15 of 20 tasks built (Tasks 12, 13, 14 and 15 awaiting the Mac/Windows/Meet live check in Task 20)
 **Bob-reviewed:** yes (2026-12-01)
-**Last updated:** 2026-12-02
+**Last updated:** 2026-12-03
 
 | # | Task | State | Commit | Date |
 |---|------|-------|--------|------|
@@ -403,7 +403,7 @@ Repo `bruhaOS` (new worktree, branch `feat/1175-recordings` from `main` — Depe
 | 12 | macOS and Windows system capture | pending-operator-verification | 58d48c9 | 2026-12-02 |
 | 13 | Tauri tray app, consent, settings, recovery | pending-operator-verification (native tray + macOS/Windows keystore unobserved on PC3; Task 20) | 1993c9b | 2026-12-02 |
 | 14 | Native Messaging host, local socket bridge, liveness, bundling | pending-operator-verification (Chrome-confirmed extension ID and macOS/Windows socket paths unobserved; Task 20) | 4d6351e | 2026-12-02 |
-| 15 | Chrome extension: call detection, title, caption speakers | pending | — | — |
+| 15 | Chrome extension: call detection, title, caption speakers | pending-operator-verification (real Meet DOM and caption selectors unobserved; Task 20) | 7c9796b | 2026-12-03 |
 | 16 | Desktop upload worker | pending | — | — |
 | 17 | Security Audit — native host, key storage, uploader | pending | — | — |
 | 18 | Local end-to-end and contract pass on PC3 | pending | — | — |
