@@ -14,6 +14,10 @@ use recorder_core::messages::{self, ExtensionMessage, MsgKind};
 use recorder_core::naming::{self, TrackKind};
 use recorder_core::sidecar::{SpeakerFiles, SpeakerLog};
 use recorder_core::state::{ActiveMeets, Session, State, accept_speaker_event};
+use recorder_core::upload::{
+    self, ItemState, RunOutcome, Timeouts, UploadProgress, UploadQueue, WorkerSettings,
+};
+use std::time::SystemTime;
 use uuid::Uuid;
 
 const USAGE: &str = "usage: recorder-cli record (--synthetic <secs> | --secs <n> [--mic] [--system]) \
@@ -21,7 +25,10 @@ const USAGE: &str = "usage: recorder-cli record (--synthetic <secs> | --secs <n>
   --synthetic: two generated tones instead of real audio\n\
   --secs/--mic/--system: record real audio for <n> seconds (needs a build with `--features live`)\n\
   --pause-at/--resume-at: seconds into a synthetic run; the paused stretch is left out of both tracks\n\
-  --events: extension messages, one JSON object per line; `at` is milliseconds from the start";
+  --events: extension messages, one JSON object per line; `at` is milliseconds from the start\n\
+       recorder-cli upload <dir> --server <url> --key <key>\n\
+  upload: sends a saved recording folder with the same worker as the app; the last line is \
+`ready <id>` or `failed <reason>`";
 const SAMPLES_PER_SECOND: usize = 48_000;
 const MIC_HZ: f32 = 440.0;
 const MEETING_HZ: f32 = 660.0;
@@ -462,8 +469,179 @@ fn record(args: &RecordArgs) -> BoxResult<PathBuf> {
     Ok(dir)
 }
 
+/// The queue file `upload` keeps inside the recording folder, so a run can be repeated.
+const QUEUE_FILE: &str = "upload-queue.json";
+
+#[derive(Debug, PartialEq, Eq)]
+struct UploadArgs {
+    dir: PathBuf,
+    server: String,
+    key: String,
+}
+
+fn parse_upload_args(args: &[String]) -> Result<UploadArgs, String> {
+    let mut it = args.iter();
+    if it.next().map(String::as_str) != Some("upload") {
+        return Err("missing command".into());
+    }
+    let (mut dir, mut server, mut key) = (None, None, None);
+    while let Some(arg) = it.next() {
+        let mut value = |name: &str| {
+            it.next()
+                .cloned()
+                .ok_or_else(|| format!("{name} needs a value"))
+        };
+        match arg.as_str() {
+            "--server" => server = Some(value("--server")?),
+            "--key" => key = Some(value("--key")?),
+            flag if flag.starts_with("--") => return Err(format!("unknown option `{flag}`")),
+            folder if dir.is_none() => dir = Some(PathBuf::from(folder)),
+            _ => return Err("upload takes one recording folder".into()),
+        }
+    }
+    let key = key.ok_or("--key is required")?;
+    if key.trim().is_empty() {
+        return Err("--key must not be empty".into());
+    }
+    Ok(UploadArgs {
+        dir: dir.ok_or("a recording folder is required")?,
+        server: server.ok_or("--server is required")?,
+        key,
+    })
+}
+
+/// The recording's `<base> - recording.json`: named after the folder when it is there, else the
+/// only `* - recording.json` in it (a folder that was renamed).
+fn manifest_in(dir: &Path) -> BoxResult<PathBuf> {
+    if let Some(base) = dir.file_name().map(|n| n.to_string_lossy().into_owned()) {
+        let named = dir.join(naming::manifest_file(&base));
+        if named.is_file() {
+            return Ok(named);
+        }
+    }
+    let mut found: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().ends_with(" - recording.json"))
+        })
+        .collect();
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        0 => Err(format!("no recording.json in {}", dir.display()).into()),
+        _ => Err(format!("more than one recording.json in {}", dir.display()).into()),
+    }
+}
+
+/// The last line of an upload and whether it counts as success.
+fn upload_result(outcome: &RunOutcome) -> (String, bool) {
+    match outcome {
+        RunOutcome::Uploaded(id) => (format!("ready {id}"), true),
+        RunOutcome::Failed(_, reason) | RunOutcome::Dropped(_, reason) => {
+            (format!("failed {reason}"), false)
+        }
+        RunOutcome::QueueNotSaved(_, why) => {
+            (format!("failed the upload queue could not be saved: {why}"), false)
+        }
+        RunOutcome::WaitingForServer => {
+            ("failed the server address is missing or not allowed".into(), false)
+        }
+        RunOutcome::WaitingForKey => ("failed no key was given".into(), false),
+        RunOutcome::Idle => ("failed nothing was due to upload".into(), false),
+    }
+}
+
+/// One line when a file starts (`seen` is the last file index printed), none for the ticks between.
+fn file_line(seen: &mut usize, p: &UploadProgress) -> Option<String> {
+    if p.file_index <= *seen {
+        return None;
+    }
+    *seen = p.file_index;
+    Some(format!(
+        "[{}/{}] sending ({} in total)",
+        p.file_index,
+        p.file_count,
+        human_bytes(p.bytes_total)
+    ))
+}
+
+/// How long until a failed item is due again; `None` when it needs a manual retry (or is not failed).
+fn retry_wait(queue: &UploadQueue, id: Uuid) -> Option<Duration> {
+    queue.items().iter().find(|i| i.id == id).and_then(|i| match &i.state {
+        ItemState::Failed { next_at: Some(at), .. } => {
+            Some(at.duration_since(SystemTime::now()).unwrap_or_default())
+        }
+        _ => None,
+    })
+}
+
+/// Uploads one recording folder with the app's own worker. Returns whether it ended `ready`.
+fn upload_dir(args: &UploadArgs) -> BoxResult<bool> {
+    let manifest = manifest_in(&args.dir)?;
+    let mut queue = UploadQueue::load(&args.dir.join(QUEUE_FILE))?;
+    queue.enqueue(manifest.clone());
+    queue.retry_failed();
+    let id = queue
+        .items()
+        .iter()
+        .find(|i| i.manifest_path == manifest)
+        .map(|i| i.id)
+        .ok_or("the recording could not be queued")?;
+    let client = upload::http_client(Timeouts::default());
+    let settings = WorkerSettings {
+        server_url: Some(args.server.clone()),
+        key: Some(args.key.clone()),
+    };
+    let mut seen = 0;
+    loop {
+        let mut on_progress = |p: UploadProgress| {
+            if let Some(line) = file_line(&mut seen, &p) {
+                println!("{line}");
+            }
+        };
+        let outcome =
+            upload::run_once(&mut queue, &client, &settings, SystemTime::now(), &mut on_progress);
+        if let (RunOutcome::Failed(_, reason), Some(wait)) = (&outcome, retry_wait(&queue, id)) {
+            println!("retrying in {}s: {reason}", wait.as_secs());
+            std::thread::sleep(wait);
+            seen = 0;
+            continue;
+        }
+        let already_done = queue
+            .items()
+            .iter()
+            .any(|i| i.id == id && i.state == ItemState::Done);
+        if outcome == RunOutcome::Idle && already_done {
+            println!("ready {id}");
+            return Ok(true);
+        }
+        let (line, ok) = upload_result(&outcome);
+        println!("{line}");
+        return Ok(ok);
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("upload") {
+        let parsed = match parse_upload_args(&args) {
+            Ok(p) => p,
+            Err(msg) => {
+                eprintln!("error: {msg}\n{USAGE}");
+                return ExitCode::from(2);
+            }
+        };
+        return match upload_dir(&parsed) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let parsed = match parse_args(&args) {
         Ok(p) => p,
         Err(msg) => {
@@ -626,6 +804,101 @@ mod tests {
         assert!(err.contains("no live capture"), "{err}");
         assert_eq!(fs::read_dir(&out).unwrap().count(), 0, "no folder was created");
         fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn parses_an_upload_command() {
+        let parsed = parse_upload_args(&args(&[
+            "upload", "some dir", "--server", "http://os.localhost:3201", "--key", "k",
+        ]))
+        .unwrap();
+        assert_eq!(
+            parsed,
+            UploadArgs {
+                dir: PathBuf::from("some dir"),
+                server: "http://os.localhost:3201".into(),
+                key: "k".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_bad_upload_input_without_echoing_the_key() {
+        for bad in [
+            args(&["upload"]),
+            args(&["upload", "d", "--key", "k"]),
+            args(&["upload", "d", "--server", "http://x"]),
+            args(&["upload", "--server", "http://x", "--key", "k"]),
+            args(&["upload", "d", "--server"]),
+            args(&["upload", "d", "--server", "http://x", "--key", "k", "--loud"]),
+            args(&["upload", "d", "e", "--server", "http://x", "--key", "k"]),
+            args(&["upload", "d", "--server", "http://x", "--key", "  "]),
+        ] {
+            let err = parse_upload_args(&bad).unwrap_err();
+            assert!(!err.contains("--key k"), "{err}");
+            assert!(!err.is_empty(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn upload_ends_in_one_ready_or_failed_line() {
+        let id = Uuid::nil();
+        assert_eq!(upload_result(&RunOutcome::Uploaded(id)), (format!("ready {id}"), true));
+        let failed = upload_result(&RunOutcome::Failed(id, upload::ERR_KEY_REJECTED.into()));
+        assert_eq!(failed, (format!("failed {}", upload::ERR_KEY_REJECTED), false));
+        let dropped = upload_result(&RunOutcome::Dropped(id, upload::MSG_DELETED.into()));
+        assert_eq!(dropped, (format!("failed {}", upload::MSG_DELETED), false));
+        for outcome in [
+            RunOutcome::Idle,
+            RunOutcome::WaitingForServer,
+            RunOutcome::WaitingForKey,
+            RunOutcome::QueueNotSaved(id, "disk full".into()),
+        ] {
+            let (line, ok) = upload_result(&outcome);
+            assert!(line.starts_with("failed "), "{line}");
+            assert!(!ok);
+        }
+    }
+
+    #[test]
+    fn upload_progress_prints_one_line_per_file_not_per_tick() {
+        let mut seen = 0;
+        let place = |index, sent| UploadProgress {
+            recording: Uuid::nil(),
+            file_index: index,
+            file_count: 3,
+            bytes_sent: sent,
+            bytes_total: 3 * 1024 * 1024,
+        };
+        assert_eq!(
+            file_line(&mut seen, &place(1, 0)).as_deref(),
+            Some("[1/3] sending (3.0 MB in total)")
+        );
+        assert_eq!(file_line(&mut seen, &place(1, 500_000)), None);
+        assert_eq!(
+            file_line(&mut seen, &place(2, 1_000_000)).as_deref(),
+            Some("[2/3] sending (3.0 MB in total)")
+        );
+    }
+
+    #[test]
+    fn the_manifest_is_found_by_the_folder_name_or_the_only_recording_json() {
+        let dir = temp_dir();
+        let named = dir.join("2026-12-02 10.00 Sync");
+        fs::create_dir_all(&named).unwrap();
+        assert!(manifest_in(&named).is_err());
+        fs::write(named.join("2026-12-02 10.00 Sync - recording.json"), "{}").unwrap();
+        assert_eq!(
+            manifest_in(&named).unwrap(),
+            named.join("2026-12-02 10.00 Sync - recording.json")
+        );
+        let renamed = dir.join("moved");
+        fs::create_dir_all(&renamed).unwrap();
+        fs::write(renamed.join("a - recording.json"), "{}").unwrap();
+        assert_eq!(manifest_in(&renamed).unwrap(), renamed.join("a - recording.json"));
+        fs::write(renamed.join("b - recording.json"), "{}").unwrap();
+        assert!(manifest_in(&renamed).is_err(), "two manifests are ambiguous");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

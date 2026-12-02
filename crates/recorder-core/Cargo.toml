@@ -11,6 +11,11 @@ publish.workspace = true
 default = []
 contract-test = []
 
+# Task 18's contract pass compiles only with the hook, so a plain `cargo test` skips the file.
+[[test]]
+name = "contract_local"
+required-features = ["contract-test"]
+
 [dependencies]
 chrono.workspace = true
 ogg.workspace = true
