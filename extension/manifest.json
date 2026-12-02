@@ -1,3 +1,18 @@
 {
-  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzRJcHrMFASUdqT8C2bZ1XhED7Y/Ie/nqV+GakuQS0TMzsdru+2lEX8rBUooB1oewFEWTN4lyJsTpoXYgavJCzm13BHkrzhcV4Ypk3mUOYFek740myXJMi0SXxn13fyJxA6NzsKfemCWeWThG8V3LPgA94DLysIC4rNVUJ/fjqFK/kB5/Xoc4OjvJCn5kgj3Le9qIdJx9N0oWRKKTAvp4NcWDW6MYjUlK463HffKLbmeICHKleFzdRLwNvIvC1FIRO9NDEKtj300PRl6DgLzR+KsxHZcjkxbxouKuG3GpkDcoRH2BogzWbLWRe6KXppL+u4KjOaQ0qnbJcQay936opQIDAQAB"
+  "manifest_version": 3,
+  "name": "Bruha Recorder",
+  "description": "Tells the Bruha Recorder app when a Google Meet call starts and ends, and who is speaking.",
+  "version": "0.1.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzRJcHrMFASUdqT8C2bZ1XhED7Y/Ie/nqV+GakuQS0TMzsdru+2lEX8rBUooB1oewFEWTN4lyJsTpoXYgavJCzm13BHkrzhcV4Ypk3mUOYFek740myXJMi0SXxn13fyJxA6NzsKfemCWeWThG8V3LPgA94DLysIC4rNVUJ/fjqFK/kB5/Xoc4OjvJCn5kgj3Le9qIdJx9N0oWRKKTAvp4NcWDW6MYjUlK463HffKLbmeICHKleFzdRLwNvIvC1FIRO9NDEKtj300PRl6DgLzR+KsxHZcjkxbxouKuG3GpkDcoRH2BogzWbLWRe6KXppL+u4KjOaQ0qnbJcQay936opQIDAQAB",
+  "permissions": ["nativeMessaging", "tabs"],
+  "host_permissions": ["https://meet.google.com/*"],
+  "background": { "service_worker": "background.js", "type": "module" },
+  "content_scripts": [
+    {
+      "matches": ["https://meet.google.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": { "default_title": "Bruha Recorder" }
 }

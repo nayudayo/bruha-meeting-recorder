@@ -1,0 +1,8 @@
+{"v":1,"kind":"call_started","meet_session":"abc-defg-hij","at":1764600000000}
+{"v":1,"kind":"title","meet_session":"abc-defg-hij","title":"Weekly sync","at":1764600000050}
+{"v":1,"kind":"speaker_changed","meet_session":"abc-defg-hij","name":"Ana Reyes","at":1764600012000}
+{"v":1,"kind":"caption_block","meet_session":"abc-defg-hij","name":"Ana Reyes","duration_ms":6400,"at":1764600019000}
+{"v":1,"kind":"speaker_changed","meet_session":"abc-defg-hij","name":"Ben Cruz","at":1764600021000}
+{"v":1,"kind":"caption_block","meet_session":"abc-defg-hij","name":"Ben Cruz","duration_ms":3100,"at":1764600028000}
+{"v":1,"kind":"call_started","meet_session":"abc-defg-hij","at":1764600030000}
+{"v":1,"kind":"call_ended","meet_session":"abc-defg-hij","at":1764600600000}

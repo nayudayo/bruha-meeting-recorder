@@ -9,6 +9,7 @@
       "!**/tmp",
       "!**/gen",
       "!docs",
+      "!extension/fixtures/*.html",
       "!DESIGN.md"
     ]
   },

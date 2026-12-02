@@ -130,21 +130,18 @@ jobs:
             target/${{ matrix.target }}/release/bundle/**/*.rpm
             target/${{ matrix.target }}/release/bundle/appimage/*.AppImage
 
-      # The extension is built in Task 15. Until `extension/dist` exists there is nothing to zip,
-      # and the job says so instead of failing.
-      - name: Extension build present?
-        id: extension
+      # The Chrome extension (Task 15) is plain JavaScript, so one leg builds and tests it.
+      - name: Test the Chrome extension
         if: runner.os == 'Linux'
-        run: |
-          if [ -d extension/dist ] && [ -n "$(ls -A extension/dist)" ]; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::extension/dist does not exist yet (Chrome extension is Task 15); uploading installers only."
-          fi
+        run: pnpm --filter extension test
+
+      - name: Build the Chrome extension
+        if: runner.os == 'Linux'
+        run: pnpm --filter extension build
 
       - uses: actions/upload-artifact@v4
-        if: runner.os == 'Linux' && steps.extension.outputs.present == 'true'
+        if: runner.os == 'Linux'
         with:
           name: chrome-extension
+          if-no-files-found: error
           path: extension/dist
