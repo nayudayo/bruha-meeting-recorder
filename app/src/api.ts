@@ -12,6 +12,8 @@ export interface Settings {
 
 export interface SettingsView extends Settings {
   has_key: boolean;
+  /** Set when the stored key could not be read; only the key row shows it. */
+  key_error: string | null;
   extension_connected: boolean;
 }
 
@@ -33,6 +35,7 @@ function mockStart(): SettingsView {
     upload_enabled: true,
     consent_acknowledged: false,
     has_key: ready,
+    key_error: null,
     extension_connected: ready,
   };
 }

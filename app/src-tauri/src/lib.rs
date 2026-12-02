@@ -8,26 +8,26 @@ pub mod keystore;
 pub mod recovery;
 pub mod settings;
 pub mod tray;
+pub mod uploader;
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use native_host::install::{EXTENSION_ID, ensure_host_manifest, host_path_beside};
-use recorder_core::manifest::RecordingManifest;
 use recorder_core::state::Event;
+use recorder_core::upload::UploadQueue;
 use serde::Serialize;
 use tauri::{AppHandle, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_notification::NotificationExt;
 
-use crate::engine::{
-    DeviceSources, Engine, Logger, Note, Notifier, UploadProgress, waiting_phase,
-};
+use crate::engine::{DeviceSources, Engine, Logger, Note, Notifier, UploadProgress};
 use crate::ipc::{Bridge, ConnEvent, Reply};
 use crate::keystore::Keystore;
 use crate::settings::{Settings, normalize_server_url};
 use crate::tray::{MenuAction, Os, TrayController};
+use crate::uploader::{Snapshot, UploadEnv, Uploader, Wake};
 
 const CONSENT_WINDOW: &str = "consent";
 const SETTINGS_WINDOW: &str = "settings";
@@ -43,6 +43,8 @@ struct Shared {
     /// shows it.
     extension_connected: bool,
     bridge: Bridge,
+    /// Wakes the upload worker ("Retry upload", a saved recording).
+    uploads: Sender<Wake>,
 }
 
 type SharedState = Arc<Mutex<Shared>>;
@@ -73,14 +75,72 @@ impl Notifier for TauriNotifier {
     }
 }
 
-#[derive(Serialize)]
+/// What the upload worker reads from, and shows through, the app's shared state.
+struct AppUploadEnv {
+    shared: SharedState,
+    notifier: Arc<TauriNotifier>,
+    log: Logger,
+}
+
+impl UploadEnv for AppUploadEnv {
+    fn snapshot(&self) -> Snapshot {
+        let guard = lock(&self.shared);
+        let settings = guard.engine.settings();
+        Snapshot {
+            upload_enabled: settings.upload_enabled,
+            server_url: settings.server_url.clone(),
+        }
+    }
+
+    fn key(&self) -> Result<Option<String>, String> {
+        lock(&self.shared).keystore.load_key().map_err(|e| e.to_string())
+    }
+
+    fn show(&self, status: Option<UploadProgress>) {
+        lock(&self.shared).engine.set_upload(status);
+    }
+
+    fn notify(&self, note: Note) {
+        self.notifier.notify(note);
+    }
+
+    fn count(&self, counter: &str) {
+        lock(&self.shared).engine.usage.record(counter, 1);
+    }
+
+    fn log(&self) -> &Logger {
+        &self.log
+    }
+}
+
+#[derive(Debug, Serialize)]
 struct SettingsView {
     server_url: Option<String>,
     meet_auto_start: bool,
     upload_enabled: bool,
     consent_acknowledged: bool,
     has_key: bool,
+    /// Set when the stored key could not be read. Only the key row shows it; every other setting
+    /// still loads.
+    key_error: Option<String>,
     extension_connected: bool,
+}
+
+/// The settings window's view. A keystore that cannot be read costs the key row, not the window.
+fn settings_view(settings: &Settings, keystore: &Keystore, extension_connected: bool) -> SettingsView {
+    let (has_key, key_error) = match keystore.load_key() {
+        Ok(key) => (key.is_some(), None),
+        Err(e) => (false, Some(format!("The saved key could not be read: {e}"))),
+    };
+    SettingsView {
+        server_url: settings.server_url.clone(),
+        meet_auto_start: settings.meet_auto_start,
+        upload_enabled: settings.upload_enabled,
+        consent_acknowledged: settings.consent_acknowledged,
+        has_key,
+        key_error,
+        extension_connected,
+    }
 }
 
 fn desktop_recordings_dir() -> PathBuf {
@@ -157,18 +217,6 @@ fn persist(shared: &mut Shared, settings: Settings) -> Result<(), String> {
     Ok(())
 }
 
-/// A saved recording with nowhere to go yet: tell the tray why (Task 16 replaces this with the
-/// real upload queue).
-fn note_waiting(shared: &mut Shared, manifest_path: &Path) {
-    let title = std::fs::read(manifest_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<RecordingManifest>(&b).ok())
-        .map_or_else(|| "Meeting".to_string(), |m| m.title);
-    let has_key = shared.keystore.load_key().ok().flatten().is_some();
-    let phase = waiting_phase(shared.engine.settings(), has_key);
-    shared.engine.set_upload(phase.map(|phase| UploadProgress { title, phase }));
-}
-
 fn handle_menu(app: &AppHandle, shared: &SharedState, tray: &TraySlot, action: MenuAction) {
     match action {
         MenuAction::FinishSetup => open_consent(app),
@@ -209,7 +257,9 @@ fn handle_menu(app: &AppHandle, shared: &SharedState, tray: &TraySlot, action: M
                         }
                     }
                     MenuAction::RetryUpload => {
-                        guard.engine.log().info("retry upload requested (the upload worker arrives in a later task)");
+                        if let Err(e) = guard.uploads.send(Wake::Retry) {
+                            guard.engine.log().error(&format!("retry upload not delivered: {e}"));
+                        }
                     }
                     _ => {}
                 }
@@ -222,16 +272,7 @@ fn handle_menu(app: &AppHandle, shared: &SharedState, tray: &TraySlot, action: M
 #[tauri::command]
 fn get_settings(shared: State<'_, SharedState>) -> Result<SettingsView, String> {
     let guard = lock(&shared);
-    let s = guard.engine.settings();
-    let has_key = guard.keystore.load_key().map_err(|e| e.to_string())?.is_some();
-    Ok(SettingsView {
-        server_url: s.server_url.clone(),
-        meet_auto_start: s.meet_auto_start,
-        upload_enabled: s.upload_enabled,
-        consent_acknowledged: s.consent_acknowledged,
-        has_key,
-        extension_connected: guard.extension_connected,
-    })
+    Ok(settings_view(guard.engine.settings(), &guard.keystore, guard.extension_connected))
 }
 
 /// Saves the address and the two switches. The consent flag is never taken from the window: only
@@ -352,25 +393,35 @@ fn install_host_manifest(log: &Logger) {
     }
 }
 
-fn spawn_refresh_loop(
-    app: AppHandle,
-    shared: SharedState,
-    tray: TraySlot,
-    stopped: Receiver<PathBuf>,
-) {
+fn spawn_refresh_loop(app: AppHandle, shared: SharedState, tray: TraySlot) {
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(REFRESH_EVERY);
-            {
-                let mut guard = lock(&shared);
-                while let Ok(path) = stopped.try_recv() {
-                    note_waiting(&mut guard, &path);
-                }
-                guard.engine.tick();
-            }
+            lock(&shared).engine.tick();
             refresh_tray(&app, &shared, &tray);
         }
     });
+}
+
+/// Loads the upload queue. A queue file that cannot be read is moved aside (never silently
+/// emptied in place) and the app starts with an empty queue; the recordings stay on the Desktop.
+fn load_upload_queue(path: &Path, log: &Logger) -> UploadQueue {
+    match UploadQueue::load(path) {
+        Ok(queue) => queue,
+        Err(e) => {
+            let mut aside = path.as_os_str().to_owned();
+            aside.push(".unreadable");
+            log.error(&format!(
+                "upload queue {} could not be read ({e}); keeping it as {}",
+                path.display(),
+                PathBuf::from(&aside).display()
+            ));
+            if let Err(e) = std::fs::rename(path, &aside) {
+                log.error(&format!("upload queue could not be moved aside: {e}"));
+            }
+            UploadQueue::new(path.to_path_buf())
+        }
+    }
 }
 
 pub fn run() {
@@ -407,7 +458,7 @@ pub fn run() {
             })?;
 
             let recordings_dir = desktop_recordings_dir();
-            let (stopped_tx, stopped_rx) = channel::<PathBuf>();
+            let (wake_tx, wake_rx) = channel::<Wake>();
             let mut engine = Engine::new(
                 recordings_dir.clone(),
                 settings.clone(),
@@ -416,12 +467,13 @@ pub fn run() {
                 log.clone(),
             )
             .with_usage_file(data_dir.join("usage.json"));
-            let hook = stopped_tx.clone();
+            let hook = wake_tx.clone();
             engine.on_stopped = Box::new(move |path| {
-                if let Err(e) = hook.send(path) {
+                if let Err(e) = hook.send(Wake::Saved(path)) {
                     eprintln!("saved recording not queued: {e}");
                 }
             });
+            let upload_queue = load_upload_queue(&data_dir.join("upload-queue.json"), &log);
 
             // Recordings a crash left half-written become ordinary finished ones.
             for recovered in recovery::scan(&recordings_dir, &log) {
@@ -440,7 +492,17 @@ pub fn run() {
                 recordings_dir,
                 extension_connected: false,
                 bridge: Bridge::new(),
+                uploads: wake_tx,
             }));
+            uploader::spawn(
+                Arc::new(AppUploadEnv {
+                    shared: shared.clone(),
+                    notifier: Arc::new(TauriNotifier(handle.clone())),
+                    log: log.clone(),
+                }),
+                Uploader::new(upload_queue),
+                wake_rx,
+            );
             install_host_manifest(&log);
             start_bridge(&shared);
             let status = lock(&shared).engine.status();
@@ -457,7 +519,7 @@ pub fn run() {
             }
             app.manage(shared.clone());
             app.manage(tray_slot.clone());
-            spawn_refresh_loop(handle.clone(), shared.clone(), tray_slot, stopped_rx);
+            spawn_refresh_loop(handle.clone(), shared.clone(), tray_slot);
             if !settings.consent_acknowledged {
                 open_consent(&handle);
             }
@@ -476,4 +538,66 @@ pub fn run() {
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rc-app-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn some_settings() -> Settings {
+        Settings {
+            server_url: Some("https://os.example.com".into()),
+            meet_auto_start: true,
+            upload_enabled: true,
+            consent_acknowledged: true,
+        }
+    }
+
+    #[test]
+    fn a_keystore_that_cannot_be_read_costs_only_the_key_row() {
+        let dir = temp_dir();
+        // A directory where the key file should be: reading it fails with something other than
+        // "not found".
+        let keystore = Keystore::file_only(dir.clone());
+        assert!(keystore.load_key().is_err());
+
+        let view = settings_view(&some_settings(), &keystore, true);
+        assert_eq!(view.server_url.as_deref(), Some("https://os.example.com"));
+        assert!(view.meet_auto_start && view.upload_enabled && view.consent_acknowledged);
+        assert!(view.extension_connected);
+        assert!(!view.has_key);
+        let why = view.key_error.expect("the key row carries the error");
+        assert!(why.starts_with("The saved key could not be read"), "{why}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_readable_keystore_reports_whether_a_key_is_stored_and_no_error() {
+        let dir = temp_dir();
+        let keystore = Keystore::file_only(dir.join("recorder-key"));
+        let none = settings_view(&some_settings(), &keystore, false);
+        assert!(!none.has_key && none.key_error.is_none());
+        keystore.store_key("bos_rec_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG").unwrap();
+        let stored = settings_view(&some_settings(), &keystore, false);
+        assert!(stored.has_key && stored.key_error.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_upload_queue_is_kept_aside_and_the_app_starts_empty() {
+        let dir = temp_dir();
+        let path = dir.join("upload-queue.json");
+        std::fs::write(&path, b"{ not json").unwrap();
+        let queue = load_upload_queue(&path, &Logger::default());
+        assert!(queue.items().is_empty());
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(dir.join("upload-queue.json.unreadable")).unwrap(), b"{ not json");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

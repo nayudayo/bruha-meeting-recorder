@@ -47,6 +47,7 @@ function paint(view: SettingsView): void {
   } else {
     showKeyInput();
   }
+  showMessage(keyError, view.key_error);
   extension.className = `glyph ${view.extension_connected ? "disc" : "ring"}`;
   extension.textContent = view.extension_connected
     ? "Connected"

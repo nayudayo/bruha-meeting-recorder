@@ -67,6 +67,9 @@ pub enum Note {
     MeetingSilent,
     SaveIncomplete,
     ChromeClosed,
+    Uploaded,
+    /// Once per recording. `retrying` is false when the upload waits for the user.
+    UploadFailed { retrying: bool },
 }
 
 impl Note {
@@ -93,6 +96,13 @@ impl Note {
                 will be finished the next time Bruha Recorder starts."
                 .into(),
             Note::ChromeClosed => "Chrome closed — recording stopped and saved.".into(),
+            Note::Uploaded => "Uploaded to bruhaOS Recordings.".into(),
+            Note::UploadFailed { retrying: true } => {
+                "Upload failed. Your files are safe on the Desktop. Retrying.".into()
+            }
+            Note::UploadFailed { retrying: false } => "Upload failed. Your files are safe on the \
+                Desktop. Open the Bruha Recorder menu to see why."
+                .into(),
         }
     }
 }
@@ -191,6 +201,8 @@ pub enum UploadFailure {
     KeyRejected,
     DailyLimit,
     FileMissing,
+    /// Any other reason, already a sentence for the menu (a refused recording, a server error).
+    Other(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,7 +215,7 @@ pub enum UploadPhase {
     Dropped,
 }
 
-/// What the uploader (Task 16) reports for the newest recording.
+/// What the uploader reports for the newest recording that needs attention.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UploadProgress {
     pub title: String,
@@ -391,7 +403,7 @@ pub struct Engine {
     last_flush: Instant,
     stop_reason: &'static str,
     silence_window_ms: u64,
-    /// Called with the manifest path once a recording is saved (Task 16 enqueues the upload).
+    /// Called with the manifest path once a recording is saved; the app queues its upload.
     pub on_stopped: Box<dyn Fn(PathBuf) + Send>,
 }
 
@@ -1637,5 +1649,15 @@ mod tests {
         assert_eq!(waiting_phase(&s, true), None);
         s.upload_enabled = false;
         assert_eq!(waiting_phase(&s, false), None);
+    }
+
+    #[test]
+    fn upload_notes_use_the_documented_texts() {
+        assert_eq!(Note::Uploaded.text(), "Uploaded to bruhaOS Recordings.");
+        assert_eq!(
+            Note::UploadFailed { retrying: true }.text(),
+            "Upload failed. Your files are safe on the Desktop. Retrying."
+        );
+        assert!(!Note::UploadFailed { retrying: false }.text().contains("Retrying"));
     }
 }

@@ -207,6 +207,9 @@ fn upload_entries(upload: &UploadProgress) -> Vec<Entry> {
                     "A file was moved or deleted",
                     Some((MenuAction::OpenRecordings, "Open recordings folder")),
                 ),
+                UploadFailure::Other(reason) => {
+                    problem(title, reason, Some((MenuAction::RetryUpload, "Retry upload")))
+                }
             }
         }
         UploadPhase::Dropped => problem(
@@ -556,6 +559,11 @@ mod tests {
                 "Retry upload",
             ),
             (UploadFailure::FileMissing, "A file was moved or deleted", "Open recordings folder"),
+            (
+                UploadFailure::Other("bruhaOS did not answer properly (503). Retrying at 14:52.".into()),
+                "bruhaOS did not answer properly (503). Retrying at 14:52.",
+                "Retry upload",
+            ),
         ];
         for (failure, reason, action) in cases {
             let v = texts(&menu_entries(&with_upload(UploadPhase::Failed(failure)), Os::Mac));

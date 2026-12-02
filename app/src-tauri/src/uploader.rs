@@ -1,0 +1,582 @@
+//! The app's side of the upload worker. The worker itself (the queue, the retries, every HTTP call)
+//! is in `recorder-core::upload`; this file runs it on a thread every few seconds and turns what
+//! it reports into the tray lines, notifications and usage counters. It holds no HTTP code.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, SystemTime};
+
+use chrono::{DateTime, Local};
+use recorder_core::manifest::RecordingManifest;
+use recorder_core::upload::{
+    self, ERR_DAILY_LIMIT, ERR_FILE_MISSING, ERR_KEY_REJECTED, ERR_NO_CONNECTION, HttpClient,
+    ItemState, QueueItem, RunOutcome, Timeouts, UploadQueue, WorkerSettings,
+};
+use uuid::Uuid;
+
+use crate::engine::{
+    Logger, Note, UploadFailure, UploadPhase, UploadProgress, waiting_phase,
+};
+use crate::settings::Settings;
+
+/// How often the worker looks for something to upload.
+pub const TICK: Duration = Duration::from_secs(5);
+/// How long the "Not uploaded — deleted on bruhaOS" line stays in the menu.
+const DROPPED_NOTICE: Duration = Duration::from_secs(3600);
+
+/// Something that wakes the worker before its next tick.
+#[derive(Debug)]
+pub enum Wake {
+    /// A recording was saved (or recovered after a crash): queue its upload.
+    Saved(PathBuf),
+    /// "Retry upload": queue every failed recording again.
+    Retry,
+}
+
+/// The settings the worker reads from the app each tick.
+pub struct Snapshot {
+    pub upload_enabled: bool,
+    pub server_url: Option<String>,
+}
+
+/// What the worker needs from the app. The app implements it over its shared state; the tests use
+/// a fake. Every method takes the app lock for as short a time as it can, and none of them
+/// refreshes the tray (the app's 1 s loop does that).
+pub trait UploadEnv: Send + Sync {
+    fn snapshot(&self) -> Snapshot;
+    /// The stored key, nothing when none is stored, or the keystore's error text. Asked only
+    /// while a recording is waiting, so an idle app never opens the system credential store.
+    fn key(&self) -> Result<Option<String>, String>;
+    fn show(&self, status: Option<UploadProgress>);
+    fn notify(&self, note: Note);
+    fn count(&self, counter: &str);
+    fn log(&self) -> &Logger;
+}
+
+fn hhmm(at: SystemTime) -> String {
+    DateTime::<Local>::from(at).format("%H:%M").to_string()
+}
+
+/// The tray's failure for a recording that stopped with `last_error`.
+pub fn failure_for(last_error: &str, next_at: Option<SystemTime>) -> UploadFailure {
+    if last_error == ERR_KEY_REJECTED {
+        UploadFailure::KeyRejected
+    } else if last_error == ERR_DAILY_LIMIT {
+        UploadFailure::DailyLimit
+    } else if last_error == ERR_FILE_MISSING {
+        UploadFailure::FileMissing
+    } else if last_error.starts_with(ERR_NO_CONNECTION) {
+        match next_at {
+            Some(at) => UploadFailure::Offline { retry_at: hhmm(at) },
+            None => UploadFailure::Other(format!("{ERR_NO_CONNECTION} — use Retry upload")),
+        }
+    } else {
+        UploadFailure::Other(match next_at {
+            Some(at) => format!("{last_error}. Retrying at {}.", hhmm(at)),
+            None => format!("{last_error} — use Retry upload"),
+        })
+    }
+}
+
+fn title_from(manifest_path: &Path) -> String {
+    let from_manifest = std::fs::read(manifest_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<RecordingManifest>(&b).ok())
+        .map(|m| m.title);
+    from_manifest.unwrap_or_else(|| "Meeting".to_string())
+}
+
+pub struct Uploader {
+    queue: UploadQueue,
+    client: HttpClient,
+    titles: HashMap<Uuid, String>,
+    /// Recordings whose failure was already announced this run.
+    announced: HashSet<Uuid>,
+    last_key: Option<String>,
+    dropped: Option<(Uuid, SystemTime)>,
+}
+
+impl Uploader {
+    pub fn new(queue: UploadQueue) -> Self {
+        Self::with_client(queue, upload::http_client(Timeouts::default()))
+    }
+
+    pub fn with_client(queue: UploadQueue, client: HttpClient) -> Self {
+        Self {
+            queue,
+            client,
+            titles: HashMap::new(),
+            announced: HashSet::new(),
+            last_key: None,
+            dropped: None,
+        }
+    }
+
+    pub fn queue(&self) -> &UploadQueue {
+        &self.queue
+    }
+
+    fn title(&mut self, item: &QueueItem) -> String {
+        self.titles
+            .entry(item.id)
+            .or_insert_with(|| title_from(&item.manifest_path))
+            .clone()
+    }
+
+    fn save(&self, log: &Logger) {
+        if let Err(e) = self.queue.save() {
+            log.error(&format!("upload queue not saved: {e}"));
+        }
+    }
+
+    pub fn wake(&mut self, wake: Wake, log: &Logger) {
+        match wake {
+            Wake::Saved(path) => {
+                log.info(&format!("queued {} for upload", path.display()));
+                self.queue.enqueue(path);
+            }
+            Wake::Retry => {
+                let n = self.queue.retry_failed();
+                log.info(&format!("retry upload requested: {n} recording(s) queued again"));
+            }
+        }
+        self.save(log);
+    }
+
+    /// The line the tray shows: a failure first, then a reason an upload is waiting, then (for an
+    /// hour) a note that a recording was deleted on bruhaOS.
+    fn status(&mut self, waiting: Option<UploadPhase>, now: SystemTime) -> Option<UploadProgress> {
+        let failed = self.queue.items().iter().rev().find_map(|i| match &i.state {
+            ItemState::Failed { last_error, next_at, .. } => {
+                Some((i.clone(), failure_for(last_error, *next_at)))
+            }
+            _ => None,
+        });
+        if let Some((item, failure)) = failed {
+            let title = self.title(&item);
+            return Some(UploadProgress { title, phase: UploadPhase::Failed(failure) });
+        }
+        let queued = self.queue.items().iter().rev().find(|i| i.state == ItemState::Queued).cloned();
+        if let (Some(item), Some(phase)) = (queued, waiting) {
+            let title = self.title(&item);
+            return Some(UploadProgress { title, phase });
+        }
+        match self.dropped {
+            Some((id, until)) if until > now => {
+                let title = self.titles.get(&id).cloned().unwrap_or_else(|| "Meeting".into());
+                Some(UploadProgress { title, phase: UploadPhase::Dropped })
+            }
+            _ => None,
+        }
+    }
+
+    /// One look at the queue: uploads what is due (one recording after another), then tells the
+    /// app how it went.
+    pub fn tick(&mut self, env: &dyn UploadEnv, now: SystemTime) {
+        let log = env.log();
+        let snapshot = env.snapshot();
+        if !snapshot.upload_enabled {
+            env.show(None);
+            return;
+        }
+        if !self.queue.has_pending() {
+            env.show(self.status(None, now));
+            return;
+        }
+        let key = match env.key() {
+            Ok(key) => key,
+            Err(e) => {
+                log.error(&format!("recorder key could not be read: {e}"));
+                None
+            }
+        };
+        if key.is_some() && key != self.last_key {
+            let n = self.queue.retry_failed_with(ERR_KEY_REJECTED);
+            if n > 0 {
+                log.info(&format!("a new key was saved: {n} recording(s) queued again"));
+                self.save(log);
+            }
+        }
+        self.last_key = key.clone();
+
+        let settings = Settings {
+            server_url: snapshot.server_url.clone(),
+            upload_enabled: snapshot.upload_enabled,
+            ..Settings::default()
+        };
+        let worker = WorkerSettings { server_url: snapshot.server_url, key: key.clone() };
+        let mut waiting = waiting_phase(&settings, key.is_some());
+        loop {
+            let current = self.queue.next_due(now);
+            let title = current.as_ref().map(|item| self.title(item)).unwrap_or_default();
+            let outcome = upload::run_once(&mut self.queue, &self.client, &worker, now, &mut |p| {
+                env.show(Some(UploadProgress {
+                    title: title.clone(),
+                    phase: UploadPhase::Uploading {
+                        file: p.file_index as u32,
+                        of: p.file_count as u32,
+                        done_bytes: p.bytes_sent,
+                        total_bytes: p.bytes_total,
+                    },
+                }));
+            });
+            let again = matches!(outcome, RunOutcome::Uploaded(_));
+            self.report(env, outcome, &mut waiting, now);
+            if !again {
+                break;
+            }
+        }
+        env.show(self.status(waiting, now));
+    }
+
+    fn report(
+        &mut self,
+        env: &dyn UploadEnv,
+        outcome: RunOutcome,
+        waiting: &mut Option<UploadPhase>,
+        now: SystemTime,
+    ) {
+        let log = env.log();
+        match outcome {
+            RunOutcome::Idle => {}
+            RunOutcome::WaitingForServer => *waiting = Some(UploadPhase::WaitingForAddress),
+            RunOutcome::WaitingForKey => *waiting = Some(UploadPhase::WaitingForKey),
+            RunOutcome::Uploaded(id) => {
+                log.info(&format!("uploaded recording {id}"));
+                self.announced.remove(&id);
+                env.count("uploads.uploaded");
+                env.notify(Note::Uploaded);
+            }
+            RunOutcome::Failed(id, why) => {
+                log.error(&format!("upload of recording {id} failed: {why}"));
+                env.count("uploads.failed");
+                if self.announced.insert(id) {
+                    let retrying = self.queue.items().iter().any(|i| {
+                        i.id == id && matches!(i.state, ItemState::Failed { next_at: Some(_), .. })
+                    });
+                    env.notify(Note::UploadFailed { retrying });
+                }
+            }
+            RunOutcome::Dropped(id, why) => {
+                log.info(&format!("recording {id} is not uploaded again: {why}"));
+                env.count("uploads.dropped");
+                self.dropped = Some((id, now + DROPPED_NOTICE));
+            }
+        }
+    }
+}
+
+/// Runs the worker until the sender side of `wake` is gone: a tick every [`TICK`], and at once
+/// when something wakes it.
+pub fn spawn(env: Arc<dyn UploadEnv>, mut uploader: Uploader, wake: Receiver<Wake>) {
+    std::thread::spawn(move || {
+        loop {
+            match wake.recv_timeout(TICK) {
+                Ok(first) => {
+                    uploader.wake(first, env.log());
+                    while let Ok(next) = wake.try_recv() {
+                        uploader.wake(next, env.log());
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            uploader.tick(env.as_ref(), SystemTime::now());
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use recorder_core::manifest::{ManifestStatus, SCHEMA_VERSION, Source, SpeakerSource, TrackEntry};
+    use recorder_core::naming::TrackKind;
+
+    use super::*;
+
+    struct FakeEnv {
+        upload_enabled: bool,
+        server_url: Mutex<Option<String>>,
+        key: Mutex<Result<Option<String>, String>>,
+        shown: Mutex<Vec<Option<UploadProgress>>>,
+        notes: Mutex<Vec<Note>>,
+        counts: Mutex<Vec<String>>,
+        key_reads: std::sync::atomic::AtomicUsize,
+        log: Logger,
+    }
+
+    impl FakeEnv {
+        fn new(server_url: Option<&str>, key: Option<&str>) -> Self {
+            Self {
+                upload_enabled: true,
+                server_url: Mutex::new(server_url.map(str::to_string)),
+                key: Mutex::new(Ok(key.map(str::to_string))),
+                shown: Mutex::new(Vec::new()),
+                notes: Mutex::new(Vec::new()),
+                counts: Mutex::new(Vec::new()),
+                key_reads: std::sync::atomic::AtomicUsize::new(0),
+                log: Logger::default(),
+            }
+        }
+
+        fn last_shown(&self) -> Option<UploadProgress> {
+            self.shown.lock().unwrap().last().cloned().flatten()
+        }
+    }
+
+    impl UploadEnv for FakeEnv {
+        fn snapshot(&self) -> Snapshot {
+            Snapshot {
+                upload_enabled: self.upload_enabled,
+                server_url: self.server_url.lock().unwrap().clone(),
+            }
+        }
+        fn key(&self) -> Result<Option<String>, String> {
+            self.key_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.key.lock().unwrap().clone()
+        }
+        fn show(&self, status: Option<UploadProgress>) {
+            self.shown.lock().unwrap().push(status);
+        }
+        fn notify(&self, note: Note) {
+            self.notes.lock().unwrap().push(note);
+        }
+        fn count(&self, counter: &str) {
+            self.counts.lock().unwrap().push(counter.to_string());
+        }
+        fn log(&self) -> &Logger {
+            &self.log
+        }
+    }
+
+    const KEY: &str = "bos_rec_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG";
+
+    struct Saved {
+        dir: PathBuf,
+        manifest: PathBuf,
+    }
+
+    impl Drop for Saved {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// A finished recording folder with the two audio tracks and its manifest.
+    fn saved(title: &str) -> Saved {
+        let dir = std::env::temp_dir().join(format!("rc-uploader-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = format!("2026-12-01 14.30 {title}");
+        let track = |kind, name: String| {
+            std::fs::write(dir.join(&name), vec![7u8; 100]).unwrap();
+            TrackEntry { kind, part: 1, filename: name, bytes: 100, duration_ms: 1000 }
+        };
+        let manifest = RecordingManifest {
+            schema_version: SCHEMA_VERSION,
+            client_recording_id: Uuid::new_v4(),
+            title: title.to_string(),
+            source: Source::Manual,
+            meet_session: None,
+            started_at: "2026-12-01T14:30:05+08:00".into(),
+            ended_at: Some("2026-12-01T14:40:05+08:00".into()),
+            duration_ms: 600_000,
+            pauses: vec![],
+            tracks: vec![
+                track(TrackKind::Mic, format!("{base} - mic.ogg")),
+                track(TrackKind::Meeting, format!("{base} - meeting.ogg")),
+            ],
+            speaker_source: SpeakerSource::None,
+            warnings: vec![],
+            status: ManifestStatus::Complete,
+        };
+        let path = dir.join(format!("{base} - recording.json"));
+        recorder_core::manifest::write_atomic(&path, &manifest).unwrap();
+        Saved { dir, manifest: path }
+    }
+
+    fn uploader_for(saved: &Saved) -> Uploader {
+        let mut u = Uploader::new(UploadQueue::new(saved.dir.join("queue").join("q.json")));
+        u.wake(Wake::Saved(saved.manifest.clone()), &Logger::default());
+        u
+    }
+
+    /// An address nothing listens on, so a request fails at once with "connection refused".
+    fn closed_address() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        format!("http://127.0.0.1:{port}")
+    }
+
+    #[test]
+    fn upload_failure_text_maps_each_known_reason_to_its_tray_failure() {
+        let at = SystemTime::now() + Duration::from_secs(60);
+        assert_eq!(failure_for(ERR_KEY_REJECTED, None), UploadFailure::KeyRejected);
+        assert_eq!(failure_for(ERR_DAILY_LIMIT, None), UploadFailure::DailyLimit);
+        assert_eq!(failure_for(ERR_FILE_MISSING, None), UploadFailure::FileMissing);
+        assert_eq!(
+            failure_for("No connection: dns error", Some(at)),
+            UploadFailure::Offline { retry_at: hhmm(at) }
+        );
+    }
+
+    #[test]
+    fn upload_failure_text_for_other_reasons_names_the_retry_time_or_the_manual_retry() {
+        let at = SystemTime::now() + Duration::from_secs(60);
+        assert_eq!(
+            failure_for("bruhaOS did not answer properly (503)", Some(at)),
+            UploadFailure::Other(format!("bruhaOS did not answer properly (503). Retrying at {}.", hhmm(at)))
+        );
+        assert_eq!(
+            failure_for("bruhaOS refused the recording (title)", None),
+            UploadFailure::Other("bruhaOS refused the recording (title) — use Retry upload".into())
+        );
+        assert_eq!(
+            failure_for("No connection: timed out", None),
+            UploadFailure::Other("No connection — use Retry upload".into())
+        );
+    }
+
+    #[test]
+    fn upload_with_no_address_waits_and_the_tray_says_where_to_set_it() {
+        let rec = saved("Weekly sync");
+        let mut u = uploader_for(&rec);
+        let env = FakeEnv::new(None, Some(KEY));
+        u.tick(&env, SystemTime::now());
+        assert_eq!(
+            env.last_shown(),
+            Some(UploadProgress { title: "Weekly sync".into(), phase: UploadPhase::WaitingForAddress })
+        );
+        assert!(env.notes.lock().unwrap().is_empty());
+        assert_eq!(u.queue().items()[0].state, ItemState::Queued);
+    }
+
+    #[test]
+    fn upload_with_an_address_but_no_key_waits_for_a_key() {
+        let rec = saved("Weekly sync");
+        let mut u = uploader_for(&rec);
+        let env = FakeEnv::new(Some("https://os.example.com"), None);
+        u.tick(&env, SystemTime::now());
+        assert_eq!(env.last_shown().map(|s| s.phase), Some(UploadPhase::WaitingForKey));
+    }
+
+    #[test]
+    fn upload_a_keystore_error_is_logged_and_reads_as_no_key() {
+        let rec = saved("Weekly sync");
+        let mut u = uploader_for(&rec);
+        let env = FakeEnv::new(Some("https://os.example.com"), None);
+        *env.key.lock().unwrap() = Err("keychain locked".into());
+        u.tick(&env, SystemTime::now());
+        assert_eq!(env.last_shown().map(|s| s.phase), Some(UploadPhase::WaitingForKey));
+    }
+
+    #[test]
+    fn upload_an_empty_queue_never_opens_the_key_store() {
+        let mut u = Uploader::new(UploadQueue::new(std::env::temp_dir().join("never-saved.json")));
+        let env = FakeEnv::new(Some("https://os.example.com"), Some(KEY));
+        u.tick(&env, SystemTime::now());
+        assert_eq!(env.key_reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(env.last_shown(), None);
+    }
+
+    #[test]
+    fn upload_turned_off_clears_the_tray_line_and_sends_nothing() {
+        let rec = saved("Weekly sync");
+        let mut u = uploader_for(&rec);
+        let mut env = FakeEnv::new(Some(closed_address().as_str()), Some(KEY));
+        env.upload_enabled = false;
+        u.tick(&env, SystemTime::now());
+        assert_eq!(env.last_shown(), None);
+        assert_eq!(u.queue().items()[0].state, ItemState::Queued);
+    }
+
+    #[test]
+    fn upload_a_refused_connection_shows_the_offline_line_and_notifies_once() {
+        let rec = saved("Weekly sync");
+        let mut u = uploader_for(&rec);
+        let env = FakeEnv::new(Some(closed_address().as_str()), Some(KEY));
+        let now = SystemTime::now();
+        u.tick(&env, now);
+        let shown = env.last_shown().expect("a failure line");
+        assert_eq!(shown.title, "Weekly sync");
+        assert!(matches!(shown.phase, UploadPhase::Failed(UploadFailure::Offline { .. })), "{shown:?}");
+        assert_eq!(*env.notes.lock().unwrap(), vec![Note::UploadFailed { retrying: true }]);
+        assert_eq!(*env.counts.lock().unwrap(), vec!["uploads.failed".to_string()]);
+
+        // The retry fails again (the time has come): the line stays, no second notification.
+        let ItemState::Failed { next_at: Some(at), .. } = u.queue().items()[0].state.clone() else {
+            panic!("no retry time");
+        };
+        u.tick(&env, at);
+        assert_eq!(env.notes.lock().unwrap().len(), 1);
+        assert_eq!(env.counts.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn upload_retry_upload_queues_failures_again_and_saves_the_queue() {
+        let rec = saved("Weekly sync");
+        let mut u = uploader_for(&rec);
+        let id = u.queue().items()[0].id;
+        u.queue.mark(
+            id,
+            ItemState::Failed { attempts: 8, last_error: ERR_DAILY_LIMIT.into(), next_at: None },
+        );
+        u.wake(Wake::Retry, &Logger::default());
+        assert_eq!(u.queue().items()[0].state, ItemState::Queued);
+        let on_disk = UploadQueue::load(&rec.dir.join("queue").join("q.json")).unwrap();
+        assert_eq!(on_disk.items()[0].state, ItemState::Queued);
+    }
+
+    #[test]
+    fn upload_a_new_key_queues_the_recordings_the_old_key_failed() {
+        let rec = saved("Weekly sync");
+        let mut u = uploader_for(&rec);
+        let env = FakeEnv::new(None, Some(KEY));
+        u.tick(&env, SystemTime::now());
+        let id = u.queue().items()[0].id;
+        u.queue.mark(
+            id,
+            ItemState::Failed { attempts: 1, last_error: ERR_KEY_REJECTED.into(), next_at: None },
+        );
+        // Same key: still failed. A different key: queued again.
+        u.tick(&env, SystemTime::now());
+        assert!(matches!(u.queue().items()[0].state, ItemState::Failed { .. }));
+        *env.key.lock().unwrap() = Ok(Some(KEY.replace("ABCDEFG", "GFEDCBA")));
+        u.tick(&env, SystemTime::now());
+        assert_eq!(u.queue().items()[0].state, ItemState::Queued);
+        assert_eq!(env.last_shown().map(|s| s.phase), Some(UploadPhase::WaitingForAddress));
+    }
+
+    #[test]
+    fn upload_a_key_failure_shows_the_settings_line_and_does_not_promise_a_retry() {
+        let rec = saved("Weekly sync");
+        let mut u = uploader_for(&rec);
+        let id = u.queue().items()[0].id;
+        u.queue.mark(
+            id,
+            ItemState::Failed { attempts: 1, last_error: ERR_KEY_REJECTED.into(), next_at: None },
+        );
+        let status = u.status(None, SystemTime::now()).unwrap();
+        assert_eq!(status.phase, UploadPhase::Failed(UploadFailure::KeyRejected));
+    }
+
+    #[test]
+    fn upload_a_dropped_recording_shows_its_note_for_an_hour_then_clears() {
+        let rec = saved("Weekly sync");
+        let mut u = uploader_for(&rec);
+        let id = u.queue().items()[0].id;
+        let now = SystemTime::now();
+        let item = u.queue().items()[0].clone();
+        u.title(&item);
+        u.queue.mark(id, ItemState::Dropped { reason: "gone".into() });
+        u.dropped = Some((id, now + DROPPED_NOTICE));
+        assert_eq!(
+            u.status(None, now),
+            Some(UploadProgress { title: "Weekly sync".into(), phase: UploadPhase::Dropped })
+        );
+        assert_eq!(u.status(None, now + DROPPED_NOTICE + Duration::from_secs(1)), None);
+    }
+}
