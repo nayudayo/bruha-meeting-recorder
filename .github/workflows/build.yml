@@ -128,7 +128,7 @@ jobs:
             target/${{ matrix.target }}/release/bundle/nsis/*.exe
             target/${{ matrix.target }}/release/bundle/**/*.deb
             target/${{ matrix.target }}/release/bundle/**/*.rpm
-            target/${{ matrix.target }}/release/bundle/**/*.AppImage
+            target/${{ matrix.target }}/release/bundle/appimage/*.AppImage
 
       # The extension is built in Task 15. Until `extension/dist` exists there is nothing to zip,
       # and the job says so instead of failing.
