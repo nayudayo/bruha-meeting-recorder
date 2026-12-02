@@ -1,27 +1,45 @@
 use std::fs;
 use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, FixedOffset, Local, SecondsFormat};
+use recorder_core::clock::RecordingClock;
 use recorder_core::encoder::{EncoderOpts, FinishedFile, PartRoller};
 use recorder_core::manifest::{
     self, ManifestStatus, RecordingManifest, SCHEMA_VERSION, Source, SpeakerSource, TrackEntry,
 };
+use recorder_core::messages::{self, ExtensionMessage, MsgKind};
 use recorder_core::naming::{self, TrackKind};
+use recorder_core::sidecar::{SpeakerFiles, SpeakerLog};
+use recorder_core::state::{ActiveMeets, Session, State, accept_speaker_event};
 use uuid::Uuid;
 
-const USAGE: &str = "usage: recorder-cli record --synthetic <secs> --out <dir> [--title <t>]";
+const USAGE: &str = "usage: recorder-cli record --synthetic <secs> --out <dir> [--title <t>] \
+[--pause-at <s> --resume-at <s>] [--events <jsonl>]\n\
+  --pause-at/--resume-at: seconds into the run; the paused stretch is left out of both tracks\n\
+  --events: extension messages, one JSON object per line; `at` is milliseconds from the start";
 const SAMPLES_PER_SECOND: usize = 48_000;
 const MIC_HZ: f32 = 440.0;
 const MEETING_HZ: f32 = 660.0;
 const FALLBACK_TITLE: &str = "Recording";
+
+type BoxResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Debug, PartialEq, Eq)]
 struct RecordArgs {
     synthetic_secs: u32,
     out: PathBuf,
     title: String,
+    pause_at: Option<u32>,
+    resume_at: Option<u32>,
+    events: Option<PathBuf>,
+}
+
+fn parse_secs(flag: &str, raw: &str) -> Result<u32, String> {
+    raw.parse()
+        .map_err(|_| format!("{flag} wants whole seconds, got `{raw}`"))
 }
 
 fn parse_args(args: &[String]) -> Result<RecordArgs, String> {
@@ -32,6 +50,7 @@ fn parse_args(args: &[String]) -> Result<RecordArgs, String> {
         None => return Err("missing command".into()),
     }
     let (mut secs, mut out, mut title) = (None, None, String::new());
+    let (mut pause_at, mut resume_at, mut events) = (None, None, None);
     while let Some(flag) = it.next() {
         let mut value = |name: &str| {
             it.next()
@@ -40,10 +59,7 @@ fn parse_args(args: &[String]) -> Result<RecordArgs, String> {
         };
         match flag.as_str() {
             "--synthetic" => {
-                let raw = value("--synthetic")?;
-                let n: u32 = raw
-                    .parse()
-                    .map_err(|_| format!("--synthetic wants whole seconds, got `{raw}`"))?;
+                let n = parse_secs("--synthetic", &value("--synthetic")?)?;
                 if n == 0 {
                     return Err("--synthetic must be at least 1 second".into());
                 }
@@ -51,13 +67,31 @@ fn parse_args(args: &[String]) -> Result<RecordArgs, String> {
             }
             "--out" => out = Some(PathBuf::from(value("--out")?)),
             "--title" => title = value("--title")?,
+            "--pause-at" => pause_at = Some(parse_secs("--pause-at", &value("--pause-at")?)?),
+            "--resume-at" => resume_at = Some(parse_secs("--resume-at", &value("--resume-at")?)?),
+            "--events" => events = Some(PathBuf::from(value("--events")?)),
             other => return Err(format!("unknown option `{other}`")),
         }
     }
+    let synthetic_secs =
+        secs.ok_or("--synthetic is required (real capture arrives in a later task)")?;
+    match (pause_at, resume_at) {
+        (None, Some(_)) => return Err("--resume-at needs --pause-at".into()),
+        (Some(p), _) if p >= synthetic_secs => {
+            return Err("--pause-at must fall inside the run".into());
+        }
+        (Some(p), Some(r)) if r <= p => {
+            return Err("--resume-at must be after --pause-at".into());
+        }
+        _ => {}
+    }
     Ok(RecordArgs {
-        synthetic_secs: secs.ok_or("--synthetic is required (real capture arrives in a later task)")?,
+        synthetic_secs,
         out: out.ok_or("--out is required")?,
         title,
+        pause_at,
+        resume_at,
+        events,
     })
 }
 
@@ -105,9 +139,164 @@ fn rfc3339(t: DateTime<FixedOffset>) -> String {
     t.to_rfc3339_opts(SecondsFormat::Secs, false)
 }
 
-fn record(args: &RecordArgs) -> Result<PathBuf, Box<dyn std::error::Error>> {
+fn at_offset(t0: Instant, at_ms: i64) -> Instant {
+    t0 + Duration::from_millis(at_ms.max(0) as u64)
+}
+
+fn load_events(path: &Path) -> BoxResult<Vec<ExtensionMessage>> {
+    let text = fs::read_to_string(path)?;
+    let mut events = Vec::new();
+    for (i, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
+        let n = i + 1;
+        let msg = messages::parse_line(line).map_err(|e| format!("{}:{n}: {e}", path.display()))?;
+        let speaker_kind = matches!(msg.kind, MsgKind::SpeakerChanged | MsgKind::CaptionBlock);
+        if speaker_kind && msg.name.is_none() {
+            return Err(format!("{}:{n}: speaker event without a name", path.display()).into());
+        }
+        if msg.kind == MsgKind::CaptionBlock && msg.duration_ms.is_none() {
+            return Err(format!("{}:{n}: caption_block without duration_ms", path.display()).into());
+        }
+        events.push(msg);
+    }
+    events.sort_by_key(|m| m.at);
+    Ok(events)
+}
+
+/// Which open call a manual recording takes names from, learned from the file's call_started and
+/// title messages.
+fn bind_session(events: &[ExtensionMessage], t0: Instant) -> (Option<String>, Option<String>) {
+    let mut meets = ActiveMeets::new();
+    for msg in events {
+        let at = at_offset(t0, msg.at);
+        match msg.kind {
+            MsgKind::CallStarted => meets.started(&msg.meet_session, msg.title.as_deref(), at),
+            MsgKind::Title => {
+                if let Some(title) = &msg.title {
+                    meets.title(&msg.meet_session, title, at);
+                }
+            }
+            _ => {}
+        }
+    }
+    meets.bind_for_manual()
+}
+
+/// Replays speaker events against the finished clock. An event is logged at the recorded time of
+/// its receipt and only when the state machine would accept it, so none lands inside a pause.
+/// Returns the files and how many events were refused.
+fn log_speaker_events(
+    dir: &Path,
+    base: &str,
+    events: &[ExtensionMessage],
+    bound: Option<&str>,
+    clock: &RecordingClock,
+    t0: Instant,
+) -> BoxResult<(Option<SpeakerFiles>, usize)> {
+    let session = Session {
+        client_recording_id: Uuid::nil(),
+        source: Source::Manual,
+        meet_session: bound.map(str::to_string),
+        title: String::new(),
+    };
+    let mut log = SpeakerLog::create(dir, base);
+    let mut refused = 0;
+    for msg in events {
+        if !matches!(msg.kind, MsgKind::SpeakerChanged | MsgKind::CaptionBlock) {
+            continue;
+        }
+        let when = at_offset(t0, msg.at);
+        let state = if clock.paused_at(when) {
+            State::Paused { session: session.clone() }
+        } else {
+            State::Recording { session: session.clone() }
+        };
+        if !accept_speaker_event(&state, &msg.meet_session) {
+            refused += 1;
+            continue;
+        }
+        let t_ms = clock.elapsed_ms(when);
+        let name = msg.name.as_deref().unwrap_or_default();
+        match msg.kind {
+            MsgKind::SpeakerChanged => log.speaker_changed(t_ms, name)?,
+            _ => log.caption_block(t_ms, msg.duration_ms.unwrap_or_default(), name, None)?,
+        }
+    }
+    Ok((log.finish()?, refused))
+}
+
+struct Captured {
+    mic: Vec<FinishedFile>,
+    meeting: Vec<FinishedFile>,
+}
+
+/// Writes the synthetic audio. A second whose index is inside `[pause_at, resume_at)` is skipped
+/// for both tracks, so the pause shortens them.
+fn capture(
+    args: &RecordArgs,
+    dir: &Path,
+    base: &str,
+    clock: &mut RecordingClock,
+    t0: Instant,
+) -> BoxResult<Captured> {
+    let opts = EncoderOpts::default();
+    let mut mic = PartRoller::new(dir, base, TrackKind::Mic, opts);
+    let mut meeting = PartRoller::new(dir, base, TrackKind::Meeting, opts);
+    let tty = std::io::stdout().is_terminal();
+    let mut stdout = std::io::stdout().lock();
+    let mut recorded: u32 = 0;
+
+    for sec in 0..args.synthetic_secs {
+        let now = t0 + Duration::from_secs(u64::from(sec));
+        if args.pause_at == Some(sec) {
+            clock.pause(now);
+        }
+        if args.resume_at == Some(sec) {
+            clock.resume(now);
+        }
+        let line = if clock.is_paused() {
+            format!("[paused] {}", mmss(recorded))
+        } else {
+            let first = u64::from(recorded) * SAMPLES_PER_SECOND as u64;
+            mic.write(&sine_block(MIC_HZ, first))?;
+            meeting.write(&sine_block(MEETING_HZ, first))?;
+            recorded += 1;
+            let at = mmss(recorded);
+            let (mic_size, meeting_size) = (
+                human_bytes(mic.bytes_written()),
+                human_bytes(meeting.bytes_written()),
+            );
+            if tty {
+                format!("[mic] {at} {mic_size}  [meeting] {at} {meeting_size}")
+            } else {
+                format!("[mic] {at} {mic_size}\n[meeting] {at} {meeting_size}")
+            }
+        };
+        if tty {
+            write!(stdout, "\r{line}")?;
+        } else {
+            writeln!(stdout, "{line}")?;
+        }
+        stdout.flush()?;
+    }
+    if tty {
+        writeln!(stdout)?;
+    }
+    clock.resume(t0 + Duration::from_secs(u64::from(args.synthetic_secs)));
+    Ok(Captured {
+        mic: mic.finish()?,
+        meeting: meeting.finish()?,
+    })
+}
+
+fn record(args: &RecordArgs) -> BoxResult<PathBuf> {
     let started = Local::now().fixed_offset();
+    let t0 = Instant::now();
     let title = naming::sanitize_title(&args.title, FALLBACK_TITLE);
+    let events = match &args.events {
+        Some(path) => load_events(path)?,
+        None => Vec::new(),
+    };
+    let (bound, bind_warning) = bind_session(&events, t0);
     fs::create_dir_all(&args.out)?;
     let dir = naming::unique_dir(&args.out, &naming::folder_name(started, &title));
     fs::create_dir(&dir)?;
@@ -123,59 +312,62 @@ fn record(args: &RecordArgs) -> Result<PathBuf, Box<dyn std::error::Error>> {
         client_recording_id: Uuid::new_v4(),
         title,
         source: Source::Manual,
-        meet_session: None,
+        meet_session: bound.clone(),
         started_at: rfc3339(started),
         ended_at: None,
         duration_ms: 0,
         pauses: vec![],
         tracks: vec![],
         speaker_source: SpeakerSource::None,
-        warnings: vec![],
+        warnings: bind_warning.into_iter().collect(),
         status: ManifestStatus::Recording,
     };
     manifest::write_atomic(&manifest_path, &manifest)?;
 
-    let opts = EncoderOpts::default();
-    let mut mic = PartRoller::new(&dir, &base, TrackKind::Mic, opts);
-    let mut meeting = PartRoller::new(&dir, &base, TrackKind::Meeting, opts);
-    let tty = std::io::stdout().is_terminal();
-    let mut stdout = std::io::stdout().lock();
-
-    for sec in 0..args.synthetic_secs {
-        let first = u64::from(sec) * SAMPLES_PER_SECOND as u64;
-        mic.write(&sine_block(MIC_HZ, first))?;
-        meeting.write(&sine_block(MEETING_HZ, first))?;
-        let at = mmss(sec + 1);
-        let (mic_size, meeting_size) = (
-            human_bytes(mic.bytes_written()),
-            human_bytes(meeting.bytes_written()),
-        );
-        if tty {
-            write!(stdout, "\r[mic] {at} {mic_size}  [meeting] {at} {meeting_size}")?;
-        } else {
-            writeln!(stdout, "[mic] {at} {mic_size}")?;
-            writeln!(stdout, "[meeting] {at} {meeting_size}")?;
+    let mut clock = RecordingClock::start(t0);
+    let captured = match capture(args, &dir, &base, &mut clock, t0) {
+        Ok(c) => c,
+        Err(e) => {
+            manifest.status = ManifestStatus::Interrupted;
+            manifest.ended_at = Some(rfc3339(Local::now().fixed_offset()));
+            if let Err(write_err) = manifest::write_atomic(&manifest_path, &manifest) {
+                eprintln!("warning: could not mark the recording interrupted: {write_err}");
+            }
+            return Err(e);
         }
-        stdout.flush()?;
-    }
-    if tty {
-        writeln!(stdout)?;
-    }
+    };
 
-    let mic_files = mic.finish()?;
-    let meeting_files = meeting.finish()?;
+    let (speaker_files, refused) =
+        log_speaker_events(&dir, &base, &events, bound.as_deref(), &clock, t0)?;
+    let dropped = events.iter().filter(|m| m.text_dropped).count();
+    if dropped > 0 {
+        manifest
+            .warnings
+            .push(format!("caption text on {dropped} message(s) was dropped, not stored"));
+    }
+    if refused > 0 {
+        manifest.warnings.push(format!(
+            "{refused} speaker event(s) ignored (paused, or from another call)"
+        ));
+    }
     let total = |files: &[FinishedFile]| files.iter().map(|f| f.duration_ms).sum::<u64>();
-    manifest.duration_ms = total(&mic_files).max(total(&meeting_files));
+    manifest.duration_ms = total(&captured.mic).max(total(&captured.meeting));
     manifest.tracks = [
-        track_entries(TrackKind::Mic, &mic_files),
-        track_entries(TrackKind::Meeting, &meeting_files),
+        track_entries(TrackKind::Mic, &captured.mic),
+        track_entries(TrackKind::Meeting, &captured.meeting),
     ]
     .concat();
+    manifest.pauses = clock.pauses();
+    manifest.speaker_source = if speaker_files.is_some() {
+        SpeakerSource::Captions
+    } else {
+        SpeakerSource::None
+    };
     manifest.ended_at = Some(rfc3339(Local::now().fixed_offset()));
     manifest.status = ManifestStatus::Complete;
     manifest::write_atomic(&manifest_path, &manifest)?;
 
-    writeln!(stdout, "saved {}", dir.display())?;
+    println!("saved {}", dir.display());
     Ok(dir)
 }
 
@@ -205,6 +397,17 @@ mod tests {
         list.iter().map(|s| s.to_string()).collect()
     }
 
+    fn base_args() -> RecordArgs {
+        RecordArgs {
+            synthetic_secs: 5,
+            out: PathBuf::from("d"),
+            title: String::new(),
+            pause_at: None,
+            resume_at: None,
+            events: None,
+        }
+    }
+
     #[test]
     fn parses_a_full_record_command() {
         let parsed = parse_args(&args(&[
@@ -214,9 +417,27 @@ mod tests {
         assert_eq!(
             parsed,
             RecordArgs {
-                synthetic_secs: 5,
-                out: PathBuf::from("d"),
                 title: "Weekly sync".into(),
+                ..base_args()
+            }
+        );
+    }
+
+    #[test]
+    fn parses_pause_resume_and_events() {
+        let parsed = parse_args(&args(&[
+            "record", "--synthetic", "6", "--out", "d", "--pause-at", "2", "--resume-at", "4",
+            "--events", "e.jsonl",
+        ]))
+        .unwrap();
+        assert_eq!(
+            parsed,
+            RecordArgs {
+                synthetic_secs: 6,
+                pause_at: Some(2),
+                resume_at: Some(4),
+                events: Some(PathBuf::from("e.jsonl")),
+                ..base_args()
             }
         );
     }
@@ -232,6 +453,12 @@ mod tests {
             args(&["record", "--synthetic", "x", "--out", "d"]),
             args(&["record", "--synthetic", "5", "--out"]),
             args(&["record", "--synthetic", "5", "--out", "d", "--loud"]),
+            args(&["record", "--synthetic", "5", "--out", "d", "--resume-at", "3"]),
+            args(&["record", "--synthetic", "5", "--out", "d", "--pause-at", "5"]),
+            args(&[
+                "record", "--synthetic", "5", "--out", "d", "--pause-at", "3", "--resume-at", "3",
+            ]),
+            args(&["record", "--synthetic", "5", "--out", "d", "--events"]),
         ] {
             assert!(parse_args(&bad).is_err(), "{bad:?}");
         }
@@ -244,5 +471,96 @@ mod tests {
         assert_eq!(human_bytes(0), "0 KB");
         assert_eq!(human_bytes(4200), "5 KB");
         assert_eq!(human_bytes(1_258_291), "1.2 MB");
+    }
+
+    fn msg(kind: &str, session: &str, at: i64, extra: &str) -> ExtensionMessage {
+        messages::parse_line(&format!(
+            r#"{{"v":1,"kind":"{kind}","meet_session":"{session}","at":{at}{extra}}}"#
+        ))
+        .unwrap()
+    }
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rc-cli-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn speaker_events_inside_a_pause_or_from_another_call_are_refused() {
+        let t0 = Instant::now();
+        let mut clock = RecordingClock::start(t0);
+        clock.pause(t0 + Duration::from_secs(2));
+        clock.resume(t0 + Duration::from_secs(4));
+        let events = vec![
+            msg("speaker_changed", "abc", 1_000, r#","name":"Ana""#),
+            msg("speaker_changed", "abc", 3_000, r#","name":"Ben""#),
+            msg("speaker_changed", "zzz", 4_500, r#","name":"Cy""#),
+            msg("caption_block", "abc", 5_000, r#","name":"Ana","duration_ms":500"#),
+        ];
+        let dir = temp_dir();
+        let (files, refused) =
+            log_speaker_events(&dir, "x", &events, Some("abc"), &clock, t0).unwrap();
+        let jsonl = fs::read_to_string(files.unwrap().jsonl).unwrap();
+        assert_eq!(refused, 2);
+        assert_eq!(jsonl.lines().count(), 2);
+        assert!(jsonl.contains(r#""t_ms":1000"#), "{jsonl}");
+        assert!(jsonl.contains(r#""t_end_ms":3000"#), "{jsonl}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn no_bound_call_means_no_sidecar_files() {
+        let t0 = Instant::now();
+        let clock = RecordingClock::start(t0);
+        let events = vec![msg("speaker_changed", "abc", 1_000, r#","name":"Ana""#)];
+        let dir = temp_dir();
+        let (files, refused) = log_speaker_events(&dir, "x", &events, None, &clock, t0).unwrap();
+        assert_eq!(files, None);
+        assert_eq!(refused, 1);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_call_in_the_events_file_is_bound_with_a_warning_when_several_are_open() {
+        let t0 = Instant::now();
+        let events = vec![
+            msg("call_started", "old-call", 0, ""),
+            msg("call_started", "new-call", 500, ""),
+        ];
+        let (bound, warning) = bind_session(&events, t0);
+        assert_eq!(bound.as_deref(), Some("new-call"));
+        assert!(warning.unwrap().contains("new-call"));
+        assert_eq!(bind_session(&[], t0), (None, None));
+    }
+
+    #[test]
+    fn events_files_must_carry_what_the_sidecar_needs() {
+        let dir = temp_dir();
+        let write = |name: &str, body: &str| {
+            let p = dir.join(name);
+            fs::write(&p, body).unwrap();
+            p
+        };
+        let no_name = write(
+            "a.jsonl",
+            r#"{"v":1,"kind":"speaker_changed","meet_session":"a","at":1}"#,
+        );
+        assert!(load_events(&no_name).is_err());
+        let no_duration = write(
+            "b.jsonl",
+            r#"{"v":1,"kind":"caption_block","meet_session":"a","at":1,"name":"Ana"}"#,
+        );
+        assert!(load_events(&no_duration).is_err());
+        let garbage = write("c.jsonl", "not json\n");
+        assert!(load_events(&garbage).is_err());
+        let ok = write(
+            "d.jsonl",
+            "\n{\"v\":1,\"kind\":\"call_started\",\"meet_session\":\"a\",\"at\":9}\n{\"v\":1,\"kind\":\"title\",\"meet_session\":\"a\",\"at\":2}\n",
+        );
+        let loaded = load_events(&ok).unwrap();
+        assert_eq!(loaded.iter().map(|m| m.at).collect::<Vec<_>>(), vec![2, 9]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

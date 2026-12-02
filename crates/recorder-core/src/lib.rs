@@ -1,6 +1,10 @@
+pub mod clock;
 pub mod encoder;
 pub mod manifest;
+pub mod messages;
 pub mod naming;
+pub mod sidecar;
+pub mod state;
 
 use std::path::PathBuf;
 
