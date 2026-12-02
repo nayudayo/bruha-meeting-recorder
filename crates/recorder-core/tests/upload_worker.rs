@@ -598,6 +598,34 @@ fn upload_the_wait_counts_from_the_failure_not_from_the_start_of_the_run() {
 }
 
 #[test]
+fn upload_a_recording_still_failing_six_hours_after_its_first_try_stops_retrying() {
+    let mut rig = rig(false);
+    rig.server.on("POST /api/recordings", vec![reply(503, "{}")]);
+    let t0 = SystemTime::now();
+    assert!(matches!(rig.run_at(t0), RunOutcome::Failed(..)));
+    assert!(matches!(rig.state(), ItemState::Failed { next_at: Some(_), .. }));
+
+    let late = t0 + Duration::from_secs(6 * 3600 + 60);
+    let out = rig.run_at(late);
+    assert!(matches!(out, RunOutcome::Failed(_, ref why) if why.contains("6 hours")), "{out:?}");
+    assert!(matches!(rig.state(), ItemState::Failed { next_at: None, .. }));
+    assert_eq!(rig.server.count("POST /api/recordings"), 1, "no request after the deadline");
+    // A manual retry starts the clock again.
+    assert_eq!(rig.queue.retry_failed(), 1);
+    assert_eq!(rig.queue.items()[0].started_at, None);
+}
+
+#[test]
+fn upload_a_failure_remembers_which_file_was_in_flight() {
+    let mut rig = rig(false);
+    let created = rig.server.created(&THREE, 1);
+    rig.server.on("POST /api/recordings", vec![created]);
+    rig.server.on("PUT /put/1", vec![reply(400, r#"{"error":"invalid mime type"}"#)]);
+    assert!(matches!(rig.run(), RunOutcome::Failed(..)));
+    assert_eq!(rig.queue.items()[0].failed_file.as_deref(), Some("mic"));
+}
+
+#[test]
 fn upload_a_create_answer_over_sixteen_kib_is_read_whole() {
     let mut rig = rig(false);
     let pad = "x".repeat(8_000);

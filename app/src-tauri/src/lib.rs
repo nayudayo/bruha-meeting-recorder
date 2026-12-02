@@ -104,8 +104,8 @@ impl UploadEnv for AppUploadEnv {
         self.notifier.notify(note);
     }
 
-    fn count(&self, counter: &str) {
-        lock(&self.shared).engine.usage.record(counter, 1);
+    fn count(&self, counter: &str, n: u64) {
+        lock(&self.shared).engine.usage.record(counter, n);
     }
 
     fn log(&self) -> &Logger {
@@ -299,7 +299,10 @@ fn save_settings(
 
 #[tauri::command]
 fn set_key(shared: State<'_, SharedState>, key: String) -> Result<(), String> {
-    lock(&shared).keystore.store_key(&key).map_err(|e| e.to_string())
+    let guard = lock(&shared);
+    guard.keystore.store_key(&key).map_err(|e| e.to_string())?;
+    // A recording the old key failed can try again with this one.
+    guard.uploads.send(Wake::KeyChanged).map_err(|e| e.to_string())
 }
 
 #[tauri::command]

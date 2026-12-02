@@ -31,12 +31,14 @@ use crate::{Error, Result};
 /// manual "Retry upload".
 pub const MAX_ATTEMPTS: u32 = 8;
 /// Base of the retry delay; the wait doubles per attempt up to 2^7 times this.
-pub const BACKOFF_BASE_MS: u64 = 30_000;
+pub const BACKOFF_BASE_MS: u64 = 2_000;
+/// A recording that has not uploaded this long after its first try stops retrying on its own.
+pub const TOTAL_DEADLINE: Duration = Duration::from_secs(6 * 3600);
 const BACKOFF_MAX_EXPONENT: u32 = 7;
 /// A server's `Retry-After` is honoured up to this long.
 const RETRY_AFTER_CAP: Duration = Duration::from_secs(3600);
 /// How long a `create`, `confirm` or `complete` call may take.
-const API_TIMEOUT: Duration = Duration::from_secs(30);
+const API_TIMEOUT: Duration = Duration::from_secs(15);
 /// How often progress is reported while a file is on the wire.
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 /// Finished (done or dropped) items kept in the queue file; older ones are forgotten.
@@ -53,6 +55,7 @@ pub const ERR_NO_CONNECTION: &str = "No connection";
 pub const MSG_DELETED: &str = "Deleted on bruhaOS — not uploaded again";
 const MSG_BAD_ANSWER: &str = "bruhaOS answered in a form this app does not understand";
 const MSG_FILE_CHANGED: &str = "A file changed on disk while it was uploading";
+const MSG_DEADLINE: &str = "Gave up after 6 hours of trying — use Retry upload";
 const MSG_NO_END: &str = "The recording was never finished (recording.json has no end time)";
 
 // ---------------------------------------------------------------------------------------------
@@ -314,6 +317,12 @@ pub struct QueueItem {
     pub id: Uuid,
     pub manifest_path: PathBuf,
     pub state: ItemState,
+    /// When the first try began; the 6 hour deadline counts from here. Cleared by a manual retry.
+    #[serde(default)]
+    pub started_at: Option<SystemTime>,
+    /// The kind of the file in flight when the last try failed, for the give-up log line.
+    #[serde(default)]
+    pub failed_file: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -366,7 +375,27 @@ impl UploadQueue {
         }
         let id = read_manifest(&manifest_path)
             .map_or_else(|_| Uuid::new_v4(), |m| m.client_recording_id);
-        self.items.push(QueueItem { id, manifest_path, state: ItemState::Queued });
+        self.items.push(QueueItem {
+            id,
+            manifest_path,
+            state: ItemState::Queued,
+            started_at: None,
+            failed_file: None,
+        });
+    }
+
+    fn with_item(&mut self, id: Uuid, change: impl FnOnce(&mut QueueItem)) {
+        if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
+            change(item);
+        }
+    }
+
+    pub fn set_started_at(&mut self, id: Uuid, at: Option<SystemTime>) {
+        self.with_item(id, |i| i.started_at = at);
+    }
+
+    pub fn set_failed_file(&mut self, id: Uuid, kind: Option<&str>) {
+        self.with_item(id, |i| i.failed_file = kind.map(str::to_string));
     }
 
     /// True while any recording still needs an upload or a decision (anything not done or dropped).
@@ -418,6 +447,7 @@ impl UploadQueue {
         for item in &mut self.items {
             if matches!(&item.state, ItemState::Failed { last_error, .. } if pick(last_error)) {
                 item.state = ItemState::Queued;
+                item.started_at = None;
                 n += 1;
             }
         }
@@ -760,6 +790,7 @@ fn run_cycle(
     attempt: u32,
     progress: &mut dyn FnMut(UploadProgress),
     hooks: &mut Hooks,
+    at: &mut Option<&'static str>,
 ) -> std::result::Result<(), Stop> {
     let request = ctx.api("api/recordings").json(&create_body(ctx.manifest, ctx.files));
     let answer = exchange(Op::Create, request)?;
@@ -780,11 +811,13 @@ fn run_cycle(
     let mut before = 0;
     for (i, (target, file)) in todo.iter().enumerate() {
         let place = Place { recording: ctx.id, index: i + 1, count: todo.len(), before, total };
+        *at = Some(file.kind);
         put_file(ctx, target, file, attempt, &place, progress, hooks)?;
         let confirm = format!("api/recordings/{}/files/{}/confirm", created.recording_id, target.file_id);
         exchange(Op::Confirm, ctx.api(&confirm))?;
         before += file.size_bytes;
     }
+    *at = None;
     exchange(Op::Complete, ctx.api(&format!("api/recordings/{}/complete", created.recording_id)))?;
     Ok(())
 }
@@ -851,9 +884,18 @@ fn upload_one(
     let ctx = Ctx { client, base, key, id, manifest: &manifest, files: &files };
     let mut attempts = started_with;
     let mut rng = SystemRng::new();
+    let began = item.started_at.unwrap_or_else(|| now.max(SystemTime::now()));
+    let deadline = began + TOTAL_DEADLINE;
+    if now.max(SystemTime::now()) > deadline {
+        return fail(queue, id, started_with, MSG_DEADLINE, None, None);
+    }
+    queue.set_started_at(id, Some(began));
     loop {
         queue.mark(id, ItemState::Uploading);
-        match run_cycle(&ctx, attempts, progress, hooks) {
+        let mut at = None;
+        let cycle = run_cycle(&ctx, attempts, progress, hooks, &mut at);
+        queue.set_failed_file(id, if cycle.is_err() { at } else { None });
+        match cycle {
             Ok(()) => return settle(queue, id, ItemState::Done, RunOutcome::Uploaded(id)),
             Err(Stop::Refresh) => {
                 attempts += 1;
@@ -868,9 +910,10 @@ fn upload_one(
                 // run for minutes before it fails. `now` stays a floor for callers that pass a
                 // later time.
                 let failed_at = now.max(SystemTime::now());
-                let next_at = (attempts < MAX_ATTEMPTS).then(|| {
-                    failed_at + retry_after.unwrap_or_else(|| backoff(attempts - 1, BACKOFF_BASE_MS, &mut rng))
-                });
+                let wait = retry_after.unwrap_or_else(|| backoff(attempts - 1, BACKOFF_BASE_MS, &mut rng));
+                let next_at = (attempts < MAX_ATTEMPTS)
+                    .then_some(failed_at + wait)
+                    .filter(|at| *at <= deadline);
                 return fail(queue, id, attempts, &reason, next_at, None);
             }
             Err(Stop::Failed(reason)) => return fail(queue, id, attempts + 1, &reason, None, None),

@@ -25,6 +25,8 @@ use crate::settings::Settings;
 pub const TICK: Duration = Duration::from_secs(5);
 /// How long the "Not uploaded — deleted on bruhaOS" line stays in the menu.
 const DROPPED_NOTICE: Duration = Duration::from_secs(3600);
+/// The key is read from the credential store at most this often while uploads wait.
+const KEY_RECHECK: Duration = Duration::from_secs(60);
 
 /// Something that wakes the worker before its next tick.
 #[derive(Debug)]
@@ -33,6 +35,8 @@ pub enum Wake {
     Saved(PathBuf),
     /// "Retry upload": queue every failed recording again.
     Retry,
+    /// The Settings window saved a new key: queue the recordings the old one failed.
+    KeyChanged,
 }
 
 /// The settings the worker reads from the app each tick.
@@ -51,7 +55,7 @@ pub trait UploadEnv: Send + Sync {
     fn key(&self) -> Result<Option<String>, String>;
     fn show(&self, status: Option<UploadProgress>);
     fn notify(&self, note: Note);
-    fn count(&self, counter: &str);
+    fn count(&self, counter: &str, n: u64);
     fn log(&self) -> &Logger;
 }
 
@@ -94,7 +98,7 @@ pub struct Uploader {
     titles: HashMap<Uuid, String>,
     /// Recordings whose failure was already announced this run.
     announced: HashSet<Uuid>,
-    last_key: Option<String>,
+    key_cache: Option<(Option<String>, SystemTime)>,
     dropped: Option<(Uuid, SystemTime)>,
 }
 
@@ -109,7 +113,7 @@ impl Uploader {
             client,
             titles: HashMap::new(),
             announced: HashSet::new(),
-            last_key: None,
+            key_cache: None,
             dropped: None,
         }
     }
@@ -123,6 +127,25 @@ impl Uploader {
             .entry(item.id)
             .or_insert_with(|| title_from(&item.manifest_path))
             .clone()
+    }
+
+    /// The stored key, re-read at most once a minute (the system credential store can be slow)
+    /// and at once after the Settings window saves a new one.
+    fn key(&mut self, env: &dyn UploadEnv, now: SystemTime) -> Option<String> {
+        if let Some((key, read_at)) = &self.key_cache {
+            if now < *read_at + KEY_RECHECK {
+                return key.clone();
+            }
+        }
+        let key = match env.key() {
+            Ok(key) => key,
+            Err(e) => {
+                env.log().error(&format!("recorder key could not be read: {e}"));
+                None
+            }
+        };
+        self.key_cache = Some((key.clone(), now));
+        key
     }
 
     fn save(&self, log: &Logger) {
@@ -140,6 +163,11 @@ impl Uploader {
             Wake::Retry => {
                 let n = self.queue.retry_failed();
                 log.info(&format!("retry upload requested: {n} recording(s) queued again"));
+            }
+            Wake::KeyChanged => {
+                self.key_cache = None;
+                let n = self.queue.retry_failed_with(ERR_KEY_REJECTED);
+                log.info(&format!("a new key was saved: {n} recording(s) queued again"));
             }
         }
         self.save(log);
@@ -175,32 +203,22 @@ impl Uploader {
     /// One look at the queue: uploads what is due (one recording after another), then tells the
     /// app how it went.
     pub fn tick(&mut self, env: &dyn UploadEnv, now: SystemTime) {
-        let log = env.log();
         let snapshot = env.snapshot();
         if !snapshot.upload_enabled {
             env.show(None);
             return;
         }
-        if !self.queue.has_pending() {
+        // Nothing due (idle, a retry still waiting, or a failure waiting for the user): no key
+        // read, no request.
+        if self.queue.next_due(now).is_none() {
             env.show(self.status(None, now));
             return;
         }
-        let key = match env.key() {
-            Ok(key) => key,
-            Err(e) => {
-                log.error(&format!("recorder key could not be read: {e}"));
-                None
-            }
-        };
-        if key.is_some() && key != self.last_key {
-            let n = self.queue.retry_failed_with(ERR_KEY_REJECTED);
-            if n > 0 {
-                log.info(&format!("a new key was saved: {n} recording(s) queued again"));
-                self.save(log);
-            }
+        if snapshot.server_url.is_none() {
+            env.show(self.status(Some(UploadPhase::WaitingForAddress), now));
+            return;
         }
-        self.last_key = key.clone();
-
+        let key = self.key(env, now);
         let settings = Settings {
             server_url: snapshot.server_url.clone(),
             upload_enabled: snapshot.upload_enabled,
@@ -211,7 +229,9 @@ impl Uploader {
         loop {
             let current = self.queue.next_due(now);
             let title = current.as_ref().map(|item| self.title(item)).unwrap_or_default();
+            let bytes = std::cell::Cell::new(0u64);
             let outcome = upload::run_once(&mut self.queue, &self.client, &worker, now, &mut |p| {
+                bytes.set(p.bytes_total);
                 env.show(Some(UploadProgress {
                     title: title.clone(),
                     phase: UploadPhase::Uploading {
@@ -223,7 +243,7 @@ impl Uploader {
                 }));
             });
             let again = matches!(outcome, RunOutcome::Uploaded(_));
-            self.report(env, outcome, &mut waiting, now);
+            self.report(env, outcome, bytes.get(), &mut waiting, now);
             if !again {
                 break;
             }
@@ -235,6 +255,7 @@ impl Uploader {
         &mut self,
         env: &dyn UploadEnv,
         outcome: RunOutcome,
+        bytes: u64,
         waiting: &mut Option<UploadPhase>,
         now: SystemTime,
     ) {
@@ -246,22 +267,33 @@ impl Uploader {
             RunOutcome::Uploaded(id) => {
                 log.info(&format!("uploaded recording {id}"));
                 self.announced.remove(&id);
-                env.count("uploads.uploaded");
+                env.count("upload_attempts.uploaded", 1);
+                env.count("upload_bytes", bytes);
                 env.notify(Note::Uploaded);
             }
             RunOutcome::Failed(id, why) => {
-                log.error(&format!("upload of recording {id} failed: {why}"));
-                env.count("uploads.failed");
+                env.count("upload_attempts.failed", 1);
+                let item = self.queue.items().iter().find(|i| i.id == id).cloned();
+                let (attempts, retry_at) = match item.as_ref().map(|i| &i.state) {
+                    Some(ItemState::Failed { attempts, next_at, .. }) => (*attempts, *next_at),
+                    _ => (0, None),
+                };
+                if retry_at.is_none() {
+                    let file = item.and_then(|i| i.failed_file).unwrap_or_else(|| "none".into());
+                    log.error(&format!(
+                        "upload_failed recording={id} file={file} attempts={attempts} reason={why}"
+                    ));
+                    env.count("upload_failures", 1);
+                } else {
+                    log.warn(&format!("upload of recording {id} failed, will retry: {why}"));
+                }
                 if self.announced.insert(id) {
-                    let retrying = self.queue.items().iter().any(|i| {
-                        i.id == id && matches!(i.state, ItemState::Failed { next_at: Some(_), .. })
-                    });
-                    env.notify(Note::UploadFailed { retrying });
+                    env.notify(Note::UploadFailed { retrying: retry_at.is_some() });
                 }
             }
             RunOutcome::Dropped(id, why) => {
                 log.info(&format!("recording {id} is not uploaded again: {why}"));
-                env.count("uploads.dropped");
+                env.count("upload_attempts.dropped", 1);
                 self.dropped = Some((id, now + DROPPED_NOTICE));
             }
         }
@@ -344,7 +376,7 @@ mod tests {
         fn notify(&self, note: Note) {
             self.notes.lock().unwrap().push(note);
         }
-        fn count(&self, counter: &str) {
+        fn count(&self, counter: &str, _n: u64) {
             self.counts.lock().unwrap().push(counter.to_string());
         }
         fn log(&self) -> &Logger {
@@ -504,7 +536,7 @@ mod tests {
         assert_eq!(shown.title, "Weekly sync");
         assert!(matches!(shown.phase, UploadPhase::Failed(UploadFailure::Offline { .. })), "{shown:?}");
         assert_eq!(*env.notes.lock().unwrap(), vec![Note::UploadFailed { retrying: true }]);
-        assert_eq!(*env.counts.lock().unwrap(), vec!["uploads.failed".to_string()]);
+        assert_eq!(*env.counts.lock().unwrap(), vec!["upload_attempts.failed".to_string()]);
 
         // The retry fails again (the time has come): the line stays, no second notification.
         let ItemState::Failed { next_at: Some(at), .. } = u.queue().items()[0].state.clone() else {
@@ -535,19 +567,60 @@ mod tests {
         let rec = saved("Weekly sync");
         let mut u = uploader_for(&rec);
         let env = FakeEnv::new(None, Some(KEY));
-        u.tick(&env, SystemTime::now());
         let id = u.queue().items()[0].id;
         u.queue.mark(
             id,
             ItemState::Failed { attempts: 1, last_error: ERR_KEY_REJECTED.into(), next_at: None },
         );
-        // Same key: still failed. A different key: queued again.
+        // Ticking alone changes nothing; the Settings window saving a key does.
         u.tick(&env, SystemTime::now());
         assert!(matches!(u.queue().items()[0].state, ItemState::Failed { .. }));
-        *env.key.lock().unwrap() = Ok(Some(KEY.replace("ABCDEFG", "GFEDCBA")));
-        u.tick(&env, SystemTime::now());
+        u.wake(Wake::KeyChanged, &Logger::default());
         assert_eq!(u.queue().items()[0].state, ItemState::Queued);
+        u.tick(&env, SystemTime::now());
         assert_eq!(env.last_shown().map(|s| s.phase), Some(UploadPhase::WaitingForAddress));
+    }
+
+    #[test]
+    fn upload_a_failure_waiting_for_the_user_never_opens_the_key_store() {
+        let rec = saved("Weekly sync");
+        let mut u = uploader_for(&rec);
+        let id = u.queue().items()[0].id;
+        u.queue.mark(
+            id,
+            ItemState::Failed { attempts: 8, last_error: ERR_DAILY_LIMIT.into(), next_at: None },
+        );
+        let env = FakeEnv::new(Some("https://os.example.com"), Some(KEY));
+        for _ in 0..3 {
+            u.tick(&env, SystemTime::now());
+        }
+        assert_eq!(env.key_reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(env.last_shown().map(|s| s.phase), Some(UploadPhase::Failed(UploadFailure::DailyLimit)));
+    }
+
+    #[test]
+    fn upload_the_key_is_read_at_most_once_a_minute_while_a_recording_waits() {
+        let rec = saved("Weekly sync");
+        let mut u = uploader_for(&rec);
+        let env = FakeEnv::new(Some("https://os.example.com"), None);
+        let now = SystemTime::now();
+        u.tick(&env, now);
+        u.tick(&env, now + Duration::from_secs(5));
+        assert_eq!(env.key_reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        u.tick(&env, now + Duration::from_secs(61));
+        assert_eq!(env.key_reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+        u.wake(Wake::KeyChanged, &Logger::default());
+        u.tick(&env, now + Duration::from_secs(62));
+        assert_eq!(env.key_reads.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn upload_waiting_for_an_address_never_opens_the_key_store() {
+        let rec = saved("Weekly sync");
+        let mut u = uploader_for(&rec);
+        let env = FakeEnv::new(None, Some(KEY));
+        u.tick(&env, SystemTime::now());
+        assert_eq!(env.key_reads.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]
