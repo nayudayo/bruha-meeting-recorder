@@ -16,9 +16,11 @@ use recorder_core::sidecar::{SpeakerFiles, SpeakerLog};
 use recorder_core::state::{ActiveMeets, Session, State, accept_speaker_event};
 use uuid::Uuid;
 
-const USAGE: &str = "usage: recorder-cli record --synthetic <secs> --out <dir> [--title <t>] \
-[--pause-at <s> --resume-at <s>] [--events <jsonl>]\n\
-  --pause-at/--resume-at: seconds into the run; the paused stretch is left out of both tracks\n\
+const USAGE: &str = "usage: recorder-cli record (--synthetic <secs> | --secs <n> [--mic] [--system]) \
+--out <dir> [--title <t>] [--pause-at <s> --resume-at <s>] [--events <jsonl>]\n\
+  --synthetic: two generated tones instead of real audio\n\
+  --secs/--mic/--system: record real audio for <n> seconds (needs a build with `--features live`)\n\
+  --pause-at/--resume-at: seconds into a synthetic run; the paused stretch is left out of both tracks\n\
   --events: extension messages, one JSON object per line; `at` is milliseconds from the start";
 const SAMPLES_PER_SECOND: usize = 48_000;
 const MIC_HZ: f32 = 440.0;
@@ -27,9 +29,22 @@ const FALLBACK_TITLE: &str = "Recording";
 
 type BoxResult<T> = Result<T, Box<dyn std::error::Error>>;
 
+// Real capture links ALSA and PulseAudio, so it only builds with `--features live`; without the
+// feature a stub answers `record --mic/--system` with a clear error.
+#[cfg_attr(not(feature = "live"), path = "live_stub.rs")]
+mod live;
+
+/// Where the audio comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Input {
+    Synthetic,
+    Live { mic: bool, system: bool },
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct RecordArgs {
-    synthetic_secs: u32,
+    input: Input,
+    secs: u32,
     out: PathBuf,
     title: String,
     pause_at: Option<u32>,
@@ -49,7 +64,8 @@ fn parse_args(args: &[String]) -> Result<RecordArgs, String> {
         Some(other) => return Err(format!("unknown command `{other}`")),
         None => return Err("missing command".into()),
     }
-    let (mut secs, mut out, mut title) = (None, None, String::new());
+    let (mut synthetic, mut live_secs, mut out, mut title) = (None, None, None, String::new());
+    let (mut mic, mut system) = (false, false);
     let (mut pause_at, mut resume_at, mut events) = (None, None, None);
     while let Some(flag) = it.next() {
         let mut value = |name: &str| {
@@ -63,8 +79,17 @@ fn parse_args(args: &[String]) -> Result<RecordArgs, String> {
                 if n == 0 {
                     return Err("--synthetic must be at least 1 second".into());
                 }
-                secs = Some(n);
+                synthetic = Some(n);
             }
+            "--secs" => {
+                let n = parse_secs("--secs", &value("--secs")?)?;
+                if n == 0 {
+                    return Err("--secs must be at least 1 second".into());
+                }
+                live_secs = Some(n);
+            }
+            "--mic" => mic = true,
+            "--system" => system = true,
             "--out" => out = Some(PathBuf::from(value("--out")?)),
             "--title" => title = value("--title")?,
             "--pause-at" => pause_at = Some(parse_secs("--pause-at", &value("--pause-at")?)?),
@@ -73,20 +98,36 @@ fn parse_args(args: &[String]) -> Result<RecordArgs, String> {
             other => return Err(format!("unknown option `{other}`")),
         }
     }
-    let synthetic_secs =
-        secs.ok_or("--synthetic is required (real capture arrives in a later task)")?;
+    let (input, secs) = match (synthetic, live_secs) {
+        (Some(_), Some(_)) => return Err("--synthetic and --secs cannot be combined".into()),
+        (Some(_), None) if mic || system => {
+            return Err("--mic and --system record real audio; drop --synthetic".into());
+        }
+        (Some(n), None) => (Input::Synthetic, n),
+        (None, Some(n)) if mic || system => (Input::Live { mic, system }, n),
+        (None, Some(_)) => return Err("--secs needs --mic, --system or both".into()),
+        (None, None) if mic || system => return Err("--mic and --system need --secs <n>".into()),
+        (None, None) => return Err("--synthetic <secs> or --secs <n> with --mic/--system is required".into()),
+    };
+    if matches!(input, Input::Live { .. }) && (pause_at.is_some() || resume_at.is_some()) {
+        return Err("--pause-at and --resume-at only work with --synthetic".into());
+    }
     match (pause_at, resume_at) {
         (None, Some(_)) => return Err("--resume-at needs --pause-at".into()),
-        (Some(p), _) if p >= synthetic_secs => {
+        (Some(p), _) if p >= secs => {
             return Err("--pause-at must fall inside the run".into());
         }
         (Some(p), Some(r)) if r <= p => {
             return Err("--resume-at must be after --pause-at".into());
         }
+        (Some(_), Some(r)) if r > secs => {
+            return Err("--resume-at must fall inside the run".into());
+        }
         _ => {}
     }
     Ok(RecordArgs {
-        synthetic_secs,
+        input,
+        secs,
         out: out.ok_or("--out is required")?,
         title,
         pause_at,
@@ -106,6 +147,31 @@ fn human_bytes(bytes: u64) -> String {
     } else {
         format!("{:.1} MB", bytes as f64 / MB as f64)
     }
+}
+
+/// One progress update: `(track name, bytes written so far)` per track. On a terminal it is one
+/// line the caller rewrites in place; piped, it is one plain line per track, so a log never
+/// holds a carriage return.
+fn progress_text(tty: bool, secs: u32, tracks: &[(&str, u64)]) -> String {
+    let at = mmss(secs);
+    let parts = tracks
+        .iter()
+        .map(|(name, bytes)| format!("[{name}] {at} {}", human_bytes(*bytes)));
+    if tty {
+        parts.collect::<Vec<_>>().join("  ")
+    } else {
+        parts.collect::<Vec<_>>().join("\n")
+    }
+}
+
+/// Prints `line` as a progress update: rewritten in place on a terminal, appended when piped.
+fn print_progress(out: &mut impl Write, tty: bool, line: &str) -> std::io::Result<()> {
+    if tty {
+        write!(out, "\r{line}")?;
+    } else {
+        writeln!(out, "{line}")?;
+    }
+    out.flush()
 }
 
 fn sine_block(hz: f32, first_sample: u64) -> Vec<f32> {
@@ -227,9 +293,14 @@ fn log_speaker_events(
     Ok((log.finish()?, refused))
 }
 
+/// What a capture run leaves behind. `failure` is set when the run broke off: the finished files
+/// are still listed so the manifest can say what survived.
+#[derive(Default)]
 struct Captured {
     mic: Vec<FinishedFile>,
     meeting: Vec<FinishedFile>,
+    warnings: Vec<String>,
+    failure: Option<String>,
 }
 
 /// Writes the synthetic audio. A second whose index is inside `[pause_at, resume_at)` is skipped
@@ -248,7 +319,7 @@ fn capture(
     let mut stdout = std::io::stdout().lock();
     let mut recorded: u32 = 0;
 
-    for sec in 0..args.synthetic_secs {
+    for sec in 0..args.secs {
         let now = t0 + Duration::from_secs(u64::from(sec));
         if args.pause_at == Some(sec) {
             clock.pause(now);
@@ -263,35 +334,31 @@ fn capture(
             mic.write(&sine_block(MIC_HZ, first))?;
             meeting.write(&sine_block(MEETING_HZ, first))?;
             recorded += 1;
-            let at = mmss(recorded);
-            let (mic_size, meeting_size) = (
-                human_bytes(mic.bytes_written()),
-                human_bytes(meeting.bytes_written()),
-            );
-            if tty {
-                format!("[mic] {at} {mic_size}  [meeting] {at} {meeting_size}")
-            } else {
-                format!("[mic] {at} {mic_size}\n[meeting] {at} {meeting_size}")
-            }
+            progress_text(
+                tty,
+                recorded,
+                &[("mic", mic.bytes_written()), ("meeting", meeting.bytes_written())],
+            )
         };
-        if tty {
-            write!(stdout, "\r{line}")?;
-        } else {
-            writeln!(stdout, "{line}")?;
-        }
-        stdout.flush()?;
+        print_progress(&mut stdout, tty, &line)?;
     }
     if tty {
         writeln!(stdout)?;
     }
-    clock.resume(t0 + Duration::from_secs(u64::from(args.synthetic_secs)));
+    clock.resume(t0 + Duration::from_secs(u64::from(args.secs)));
     Ok(Captured {
         mic: mic.finish()?,
         meeting: meeting.finish()?,
+        ..Captured::default()
     })
 }
 
 fn record(args: &RecordArgs) -> BoxResult<PathBuf> {
+    // Open the devices before anything is written, so a missing microphone leaves no folder.
+    let sources = match args.input {
+        Input::Synthetic => None,
+        Input::Live { mic, system } => Some(live::prepare(mic, system)?),
+    };
     let started = Local::now().fixed_offset();
     let t0 = Instant::now();
     let title = naming::sanitize_title(&args.title, FALLBACK_TITLE);
@@ -328,7 +395,7 @@ fn record(args: &RecordArgs) -> BoxResult<PathBuf> {
     manifest::write_atomic(&manifest_path, &manifest)?;
 
     let mut clock = RecordingClock::start(t0);
-    let end = t0 + Duration::from_secs(u64::from(args.synthetic_secs));
+    let end = t0 + Duration::from_secs(u64::from(args.secs));
     let mark_interrupted = |manifest: &mut RecordingManifest| {
         manifest.status = ManifestStatus::Interrupted;
         manifest.ended_at = Some(rfc3339(Local::now().fixed_offset()));
@@ -336,7 +403,11 @@ fn record(args: &RecordArgs) -> BoxResult<PathBuf> {
             eprintln!("warning: could not mark the recording interrupted: {write_err}");
         }
     };
-    let captured = match capture(args, &dir, &base, &mut clock, t0) {
+    let ran = match sources {
+        None => capture(args, &dir, &base, &mut clock, t0),
+        Some(sources) => live::capture(sources, args.secs, &dir, &base, t0),
+    };
+    let captured = match ran {
         Ok(c) => c,
         Err(e) => {
             mark_interrupted(&mut manifest);
@@ -352,6 +423,12 @@ fn record(args: &RecordArgs) -> BoxResult<PathBuf> {
     ]
     .concat();
     manifest.pauses = clock.pauses();
+    manifest.warnings.extend(captured.warnings);
+    if let Some(failure) = captured.failure {
+        manifest.warnings.push(failure.clone());
+        mark_interrupted(&mut manifest);
+        return Err(failure.into());
+    }
 
     let (speaker_files, refused) =
         match log_speaker_events(&dir, &base, &events, bound.as_deref(), &clock, t0, end) {
@@ -413,7 +490,8 @@ mod tests {
 
     fn base_args() -> RecordArgs {
         RecordArgs {
-            synthetic_secs: 5,
+            input: Input::Synthetic,
+            secs: 5,
             out: PathBuf::from("d"),
             title: String::new(),
             pause_at: None,
@@ -447,7 +525,7 @@ mod tests {
         assert_eq!(
             parsed,
             RecordArgs {
-                synthetic_secs: 6,
+                secs: 6,
                 pause_at: Some(2),
                 resume_at: Some(4),
                 events: Some(PathBuf::from("e.jsonl")),
@@ -473,9 +551,81 @@ mod tests {
                 "record", "--synthetic", "5", "--out", "d", "--pause-at", "3", "--resume-at", "3",
             ]),
             args(&["record", "--synthetic", "5", "--out", "d", "--events"]),
+            // R3-C1: a resume past the end of the run.
+            args(&[
+                "record", "--synthetic", "5", "--out", "d", "--pause-at", "3", "--resume-at", "6",
+            ]),
         ] {
             assert!(parse_args(&bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_resume_at_the_very_end_is_a_pause_to_the_end() {
+        let parsed = parse_args(&args(&[
+            "record", "--synthetic", "5", "--out", "d", "--pause-at", "3", "--resume-at", "5",
+        ]))
+        .unwrap();
+        assert_eq!((parsed.pause_at, parsed.resume_at), (Some(3), Some(5)));
+    }
+
+    #[test]
+    fn parses_live_capture_commands() {
+        let both = parse_args(&args(&[
+            "record", "--mic", "--system", "--secs", "5", "--out", "d",
+        ]))
+        .unwrap();
+        assert_eq!(
+            both,
+            RecordArgs {
+                input: Input::Live { mic: true, system: true },
+                ..base_args()
+            }
+        );
+        let system_only =
+            parse_args(&args(&["record", "--system", "--secs", "9", "--out", "d"])).unwrap();
+        assert_eq!(system_only.input, Input::Live { mic: false, system: true });
+        assert_eq!(system_only.secs, 9);
+    }
+
+    #[test]
+    fn rejects_inconsistent_live_flags() {
+        for bad in [
+            args(&["record", "--secs", "5", "--out", "d"]),
+            args(&["record", "--mic", "--out", "d"]),
+            args(&["record", "--mic", "--secs", "0", "--out", "d"]),
+            args(&["record", "--mic", "--secs", "5", "--synthetic", "5", "--out", "d"]),
+            args(&["record", "--synthetic", "5", "--mic", "--out", "d"]),
+            args(&["record", "--mic", "--secs", "5", "--out", "d", "--pause-at", "2"]),
+        ] {
+            assert!(parse_args(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn progress_is_one_line_on_a_terminal_and_one_line_per_track_when_piped() {
+        let tracks = [("mic", 1_258_291), ("meeting", 4_200)];
+        assert_eq!(
+            progress_text(true, 5, &tracks),
+            "[mic] 00:05 1.2 MB  [meeting] 00:05 5 KB"
+        );
+        let piped = progress_text(false, 5, &tracks);
+        assert_eq!(piped, "[mic] 00:05 1.2 MB\n[meeting] 00:05 5 KB");
+        assert!(!piped.contains('\r'));
+        assert_eq!(progress_text(false, 5, &[("mic", 0)]), "[mic] 00:05 0 KB");
+    }
+
+    #[cfg(not(feature = "live"))]
+    #[test]
+    fn a_build_without_live_capture_refuses_real_audio_up_front() {
+        let out = temp_dir();
+        let parsed =
+            parse_args(&args(&["record", "--mic", "--secs", "1", "--out", out.to_str().unwrap()]))
+                .unwrap();
+        let err = record(&parsed).unwrap_err().to_string();
+        assert!(err.contains("no live capture"), "{err}");
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 0, "no folder was created");
+        fs::remove_dir_all(&out).unwrap();
     }
 
     #[test]

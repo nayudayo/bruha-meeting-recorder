@@ -9,7 +9,15 @@ publish.workspace = true
 name = "recorder-cli"
 path = "src/main.rs"
 
+# `live` adds `record --mic --system --secs N`. It links ALSA and PulseAudio, so it is off by
+# default and a plain host build keeps only `record --synthetic`. The Docker image builds it with
+# `--features live` (scripts/docker-run.sh).
+[features]
+default = []
+live = ["dep:capture", "capture/mic", "capture/system"]
+
 [dependencies]
+capture = { workspace = true, optional = true }
 chrono.workspace = true
 recorder-core.workspace = true
 uuid.workspace = true
