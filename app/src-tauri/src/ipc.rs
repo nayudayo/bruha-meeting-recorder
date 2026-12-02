@@ -38,7 +38,9 @@ pub trait BridgeEngine {
     fn handle(&mut self, event: Event) -> Vec<Effect>;
     fn handle_host_gone(&mut self, meet_session: String) -> Vec<Effect>;
     fn push_speaker(&mut self, msg: &ExtensionMessage, receipt: Instant);
-    fn set_detector_broken(&mut self, broken: bool);
+    /// Records whether the extension's call detector is broken for one call. Each call owns its
+    /// own flag, so one call's heartbeat never clears another's warning.
+    fn set_detector_broken(&mut self, meet_session: &str, broken: bool);
     /// Shows "Chrome closed — recording stopped and saved." and counts the automatic stop.
     fn chrome_closed(&mut self);
     fn count(&mut self, counter: &str, n: u64);
@@ -58,8 +60,8 @@ impl BridgeEngine for Engine {
     fn push_speaker(&mut self, msg: &ExtensionMessage, receipt: Instant) {
         Engine::push_speaker(self, msg, receipt);
     }
-    fn set_detector_broken(&mut self, broken: bool) {
-        Engine::set_detector_broken(self, broken);
+    fn set_detector_broken(&mut self, meet_session: &str, broken: bool) {
+        Engine::set_call_detector_broken(self, meet_session, broken);
     }
     fn chrome_closed(&mut self) {
         Engine::chrome_closed(self);
@@ -121,6 +123,7 @@ impl Bridge {
     pub fn poll_due<E: BridgeEngine>(&mut self, engine: &mut E, now: Instant) {
         for session in self.liveness.due(now) {
             engine.meets_mut().call_ended(&session);
+            engine.set_detector_broken(&session, false);
             let effects = engine.handle_host_gone(session);
             if effects.contains(&Effect::StopAndSave) {
                 engine.chrome_closed();
@@ -157,14 +160,14 @@ impl Bridge {
                 self.liveness.announced(conn, &session);
                 self.liveness.reannounced(&session);
                 engine.meets_mut().started(&session, msg.title.as_deref(), receipt);
-                engine.set_detector_broken(false);
+                engine.set_detector_broken(&session, false);
                 let title = msg.title.clone().unwrap_or_else(|| FALLBACK_TITLE.to_string());
                 engine.handle(Event::MeetStarted { meet_session: session, title });
             }
             MsgKind::CallEnded => {
                 self.liveness.ended(&session);
                 engine.meets_mut().call_ended(&session);
-                engine.set_detector_broken(false);
+                engine.set_detector_broken(&session, false);
                 engine.handle(Event::MeetEnded { meet_session: session });
             }
             MsgKind::Title => {
@@ -175,7 +178,7 @@ impl Bridge {
                 engine.handle(Event::TitleChanged { meet_session: session, title });
             }
             MsgKind::SpeakerChanged | MsgKind::CaptionBlock => engine.push_speaker(&msg, receipt),
-            MsgKind::DetectorHealth => engine.set_detector_broken(true),
+            MsgKind::DetectorHealth => engine.set_detector_broken(&session, true),
         }
         Reply::Ok
     }
@@ -305,7 +308,7 @@ mod tests {
         meets: ActiveMeets,
         events: Vec<Event>,
         speakers: Vec<(MsgKind, String)>,
-        broken: Vec<bool>,
+        broken: Vec<(String, bool)>,
         notifications: u32,
         counters: Vec<(String, u64)>,
         /// What `handle_host_gone` answers.
@@ -328,8 +331,8 @@ mod tests {
         fn push_speaker(&mut self, msg: &ExtensionMessage, _receipt: Instant) {
             self.speakers.push((msg.kind, msg.name.clone().unwrap_or_default()));
         }
-        fn set_detector_broken(&mut self, broken: bool) {
-            self.broken.push(broken);
+        fn set_detector_broken(&mut self, meet_session: &str, broken: bool) {
+            self.broken.push((meet_session.to_string(), broken));
         }
         fn chrome_closed(&mut self) {
             self.notifications += 1;
@@ -399,9 +402,41 @@ mod tests {
             engine.speakers,
             vec![(MsgKind::SpeakerChanged, "Ana".to_string()), (MsgKind::CaptionBlock, "Ben".to_string())]
         );
-        assert_eq!(engine.broken, vec![true]);
+        let call = "abc-defg-hij".to_string();
+        assert_eq!(engine.broken, vec![(call.clone(), true)]);
         send(&mut bridge, &mut engine, 1, &msg("call_started", ""));
-        assert_eq!(engine.broken, vec![true, false], "a detected call clears the warning");
+        assert_eq!(engine.broken, vec![(call.clone(), true), (call, false)], "a detected call clears its warning");
+    }
+
+    #[test]
+    fn a_call_clears_only_its_own_detector_warning() {
+        let (mut bridge, mut engine) = (Bridge::new(), FakeEngine::default());
+        let other = |kind: &str| {
+            format!(r#"{{"v":1,"kind":"{kind}","meet_session":"zzz-yyyy-xxx","at":1}}"#)
+        };
+        send(&mut bridge, &mut engine, 1, &msg("detector_health", ""));
+        send(&mut bridge, &mut engine, 2, &other("call_started"));
+        send(&mut bridge, &mut engine, 2, &other("call_ended"));
+        assert_eq!(
+            engine.broken,
+            vec![
+                ("abc-defg-hij".to_string(), true),
+                ("zzz-yyyy-xxx".to_string(), false),
+                ("zzz-yyyy-xxx".to_string(), false),
+            ],
+            "every flag change names the call it came from"
+        );
+    }
+
+    #[test]
+    fn a_call_that_never_returns_drops_its_detector_warning_with_its_grace() {
+        let t0 = Instant::now();
+        let (mut bridge, mut engine) = (Bridge::new(), FakeEngine::default());
+        send(&mut bridge, &mut engine, 1, &msg("call_started", ""));
+        send(&mut bridge, &mut engine, 1, &msg("detector_health", ""));
+        bridge.closed(&mut engine, 1, t0);
+        bridge.poll_due(&mut engine, t0 + Duration::from_secs(31));
+        assert_eq!(engine.broken.last(), Some(&("abc-defg-hij".to_string(), false)));
     }
 
     #[test]

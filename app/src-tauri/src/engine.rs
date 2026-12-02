@@ -6,6 +6,7 @@
 //! capture only ever starts from `Effect::StartCapture`, which the state machine emits only after
 //! consent (and, for Meet, only when the user turned auto-start on).
 
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -378,7 +379,13 @@ pub struct Engine {
     active: Option<Active>,
     upload: Option<UploadProgress>,
     alert: Option<Alert>,
+    /// The Chrome bridge itself is down (set by the app, not by any call).
     detector_broken: bool,
+    /// Calls whose extension detector reports itself broken.
+    broken_calls: HashSet<String>,
+    /// Notices already shown for a call. The extension re-announces an open call every few
+    /// seconds, so each of these is said once per call until the condition behind it changes.
+    told: Vec<(String, NotifyKind)>,
     pub usage: Usage,
     usage_path: Option<PathBuf>,
     last_flush: Instant,
@@ -408,6 +415,8 @@ impl Engine {
             upload: None,
             alert: None,
             detector_broken: false,
+            broken_calls: HashSet::new(),
+            told: Vec::new(),
             usage: Usage::default(),
             usage_path: None,
             last_flush: Instant::now(),
@@ -427,8 +436,10 @@ impl Engine {
         self
     }
 
+    /// A settings change can change why a call could not start, so the setup notice is due again.
     pub fn set_settings(&mut self, settings: Settings) {
         self.settings = settings;
+        self.told.retain(|(_, kind)| *kind != NotifyKind::FinishSetup);
     }
 
     pub fn settings(&self) -> &Settings {
@@ -443,8 +454,23 @@ impl Engine {
         self.upload = upload;
     }
 
+    /// The bridge itself is down or up again.
     pub fn set_detector_broken(&mut self, broken: bool) {
         self.detector_broken = broken;
+    }
+
+    /// One call's detector health. The tray warning shows while the bridge is down or any call
+    /// reports broken; a call only ever changes its own flag.
+    pub fn set_call_detector_broken(&mut self, meet_session: &str, broken: bool) {
+        if broken {
+            self.broken_calls.insert(meet_session.to_string());
+        } else {
+            self.broken_calls.remove(meet_session);
+        }
+    }
+
+    fn detector_is_broken(&self) -> bool {
+        self.detector_broken || !self.broken_calls.is_empty()
     }
 
     pub fn log(&self) -> &Logger {
@@ -491,14 +517,18 @@ impl Engine {
                     }
                 }
             }
-            Event::MeetStarted { meet_session, .. }
-                if matches!(self.state, State::Idle)
-                    && self.meets.is_stopped_by_user(meet_session) =>
-            {
+            Event::MeetStarted { meet_session, .. } if self.meets.is_stopped_by_user(meet_session) => {
                 return vec![Effect::Ignore(Reason::StoppedByUser)];
+            }
+            Event::MeetEnded { meet_session } => {
+                self.told.retain(|(code, _)| code != meet_session);
             }
             _ => {}
         }
+        let announced_call = match &event {
+            Event::MeetStarted { meet_session, .. } => Some(meet_session.clone()),
+            _ => None,
+        };
         self.stop_reason = reason;
         let consent = self.settings.to_state();
         let (next, effects) = step(&self.state, event, &consent);
@@ -525,6 +555,11 @@ impl Engine {
                     if start_failed && *kind == NotifyKind::Started {
                         continue;
                     }
+                    if let Some(call) = &announced_call {
+                        if *kind != NotifyKind::Started && self.already_told(call, *kind) {
+                            continue;
+                        }
+                    }
                     self.notifier.notify(match kind {
                         NotifyKind::Started => Note::Started,
                         NotifyKind::SecondCallIgnored => Note::SecondCallIgnored,
@@ -538,7 +573,19 @@ impl Engine {
                 Effect::Ignore(_) => {}
             }
         }
+        if matches!(self.state, State::Idle) {
+            self.told.retain(|(_, kind)| *kind != NotifyKind::SecondCallIgnored);
+        }
         effects
+    }
+
+    /// True when `kind` was already said for `call`; otherwise remembers it and returns false.
+    fn already_told(&mut self, call: &str, kind: NotifyKind) -> bool {
+        if self.told.iter().any(|(c, k)| c == call && *k == kind) {
+            return true;
+        }
+        self.told.push((call.to_string(), kind));
+        false
     }
 
     /// Quit or OS logout: stops and saves a recording in progress, bounded by [`SHUTDOWN_BUDGET`].
@@ -628,7 +675,7 @@ impl Engine {
             _ => SpeakerNames::NotApplicable,
         };
         let alert = match self.alert {
-            None if self.detector_broken => Some(Alert::DetectorBroken),
+            None if self.detector_is_broken() => Some(Alert::DetectorBroken),
             other => other,
         };
         TrayStatus {
@@ -1329,6 +1376,144 @@ mod tests {
         rig.engine.handle_host_gone("abc-defg-hij".into());
         assert_eq!(rig.engine.state(), &State::Idle);
         assert!(!rig.engine.meets.is_stopped_by_user("abc-defg-hij"));
+        cleanup(&rig);
+    }
+
+    fn heartbeat(code: &str) -> Event {
+        Event::MeetStarted { meet_session: code.into(), title: "Weekly sync".into() }
+    }
+
+    fn count_of(rig: &Rig, note: Note) -> usize {
+        rig.notes.all().iter().filter(|n| **n == note).count()
+    }
+
+    #[test]
+    fn finish_setup_is_said_once_per_call_not_on_every_heartbeat() {
+        let mut rig = rig_with(Settings { meet_auto_start: true, ..Settings::default() }, |_| {});
+        for _ in 0..3 {
+            rig.engine.handle(heartbeat("abc-defg-hij"));
+        }
+        assert_eq!(count_of(&rig, Note::FinishSetup), 1);
+
+        // Another call is its own notice.
+        rig.engine.handle(heartbeat("zzz-yyyy-xxx"));
+        assert_eq!(count_of(&rig, Note::FinishSetup), 2);
+
+        // After the call ends, the same code is told again.
+        rig.engine.handle(Event::MeetEnded { meet_session: "abc-defg-hij".into() });
+        rig.engine.handle(heartbeat("abc-defg-hij"));
+        assert_eq!(count_of(&rig, Note::FinishSetup), 3);
+
+        // A manual start is the user asking, so it always answers.
+        rig.engine.manual_start();
+        rig.engine.manual_start();
+        assert_eq!(count_of(&rig, Note::FinishSetup), 5);
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn finish_setup_is_said_again_once_the_setup_changes() {
+        let mut rig = rig_with(Settings { meet_auto_start: true, ..Settings::default() }, |_| {});
+        rig.engine.handle(heartbeat("abc-defg-hij"));
+        rig.engine.handle(heartbeat("abc-defg-hij"));
+        assert_eq!(count_of(&rig, Note::FinishSetup), 1);
+
+        // The condition changed (consent given, then withdrawn): the call is told again, once.
+        rig.engine.set_settings(Settings { meet_auto_start: true, ..consented() });
+        rig.engine.set_settings(Settings { meet_auto_start: true, ..Settings::default() });
+        rig.engine.handle(heartbeat("abc-defg-hij"));
+        rig.engine.handle(heartbeat("abc-defg-hij"));
+        assert_eq!(count_of(&rig, Note::FinishSetup), 2);
+
+        rig.engine.set_settings(Settings { meet_auto_start: true, ..consented() });
+        rig.engine.handle(heartbeat("abc-defg-hij"));
+        assert!(matches!(rig.engine.state(), State::Recording { .. }), "consent given: the call records");
+        thread::sleep(Duration::from_millis(100));
+        rig.engine.handle(Event::MeetEnded { meet_session: "abc-defg-hij".into() });
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn a_second_open_call_is_said_once_not_on_every_heartbeat() {
+        let mut rig = rig_with(Settings { meet_auto_start: true, ..consented() }, |_| {});
+        rig.engine.handle(heartbeat("abc-defg-hij"));
+        assert!(matches!(rig.engine.state(), State::Recording { .. }));
+        for _ in 0..3 {
+            rig.engine.handle(heartbeat("zzz-yyyy-xxx"));
+        }
+        assert_eq!(count_of(&rig, Note::SecondCallIgnored), 1);
+
+        // A third call is its own notice.
+        rig.engine.handle(heartbeat("qqq-rrrr-sss"));
+        assert_eq!(count_of(&rig, Note::SecondCallIgnored), 2);
+
+        // The second call ends and joins again while the first still records: told again.
+        rig.engine.handle(Event::MeetEnded { meet_session: "zzz-yyyy-xxx".into() });
+        rig.engine.handle(heartbeat("zzz-yyyy-xxx"));
+        rig.engine.handle(heartbeat("zzz-yyyy-xxx"));
+        assert_eq!(count_of(&rig, Note::SecondCallIgnored), 3);
+
+        thread::sleep(Duration::from_millis(100));
+        rig.engine.handle(Event::MeetEnded { meet_session: "abc-defg-hij".into() });
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn a_second_open_call_is_said_again_after_the_recording_stops_and_another_starts() {
+        let mut rig = rig_with(Settings { meet_auto_start: true, ..consented() }, |_| {});
+        rig.engine.handle(heartbeat("abc-defg-hij"));
+        rig.engine.handle(heartbeat("zzz-yyyy-xxx"));
+        assert_eq!(count_of(&rig, Note::SecondCallIgnored), 1);
+        thread::sleep(Duration::from_millis(100));
+        rig.engine.handle(Event::Stop);
+        assert_eq!(rig.engine.state(), &State::Idle);
+
+        rig.engine.handle(heartbeat("qqq-rrrr-sss"));
+        assert!(matches!(rig.engine.state(), State::Recording { .. }));
+        rig.engine.handle(heartbeat("zzz-yyyy-xxx"));
+        rig.engine.handle(heartbeat("zzz-yyyy-xxx"));
+        assert_eq!(count_of(&rig, Note::SecondCallIgnored), 2, "a new recording, a new notice");
+        thread::sleep(Duration::from_millis(100));
+        rig.engine.handle(Event::Stop);
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn a_stopped_call_stays_silent_while_another_call_records() {
+        let mut rig = rig_with(Settings { meet_auto_start: true, ..consented() }, |_| {});
+        rig.engine.handle(heartbeat("abc-defg-hij"));
+        thread::sleep(Duration::from_millis(100));
+        rig.engine.handle(Event::Stop);
+        rig.engine.handle(heartbeat("zzz-yyyy-xxx"));
+        assert!(matches!(rig.engine.state(), State::Recording { .. }));
+
+        for _ in 0..3 {
+            let effects = rig.engine.handle(heartbeat("abc-defg-hij"));
+            assert_eq!(effects, vec![Effect::Ignore(Reason::StoppedByUser)]);
+        }
+        assert_eq!(count_of(&rig, Note::SecondCallIgnored), 0);
+        thread::sleep(Duration::from_millis(100));
+        rig.engine.handle(Event::MeetEnded { meet_session: "zzz-yyyy-xxx".into() });
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn the_detector_warning_stays_while_any_open_call_reports_broken() {
+        let mut rig = rig();
+        assert_eq!(rig.engine.status().alert, None);
+        rig.engine.set_call_detector_broken("abc-defg-hij", true);
+        rig.engine.set_call_detector_broken("zzz-yyyy-xxx", true);
+        assert_eq!(rig.engine.status().alert, Some(Alert::DetectorBroken));
+
+        rig.engine.set_call_detector_broken("zzz-yyyy-xxx", false);
+        assert_eq!(rig.engine.status().alert, Some(Alert::DetectorBroken), "the other call still reports it");
+
+        rig.engine.set_call_detector_broken("abc-defg-hij", false);
+        assert_eq!(rig.engine.status().alert, None);
+
+        rig.engine.set_detector_broken(true);
+        rig.engine.set_call_detector_broken("abc-defg-hij", false);
+        assert_eq!(rig.engine.status().alert, Some(Alert::DetectorBroken), "a call cannot clear the bridge failure");
         cleanup(&rig);
     }
 
