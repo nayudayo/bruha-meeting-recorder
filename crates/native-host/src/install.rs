@@ -141,10 +141,14 @@ fn write_manifest(target: &Path, extension_id: &str, host_path: &Path) -> Result
 #[cfg(windows)]
 fn register_in_registry(manifest: &Path) -> Result<(), InstallError> {
     let key = format!(r"HKCU\Software\Google\Chrome\NativeMessagingHosts\{HOST_NAME}");
+    use std::os::windows::process::CommandExt;
+    // The app has no console; without this flag `reg.exe` flashes one at every launch.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let status = std::process::Command::new("reg")
         .args(["add", &key, "/ve", "/t", "REG_SZ", "/d"])
         .arg(manifest)
         .arg("/f")
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| InstallError::Registry(e.to_string()))?;
     if status.status.success() {
