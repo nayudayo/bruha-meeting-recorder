@@ -383,7 +383,7 @@ Repo `bruhaOS` (new worktree, branch `feat/1175-recordings` from `main` — Depe
 ## Status
 
 **State:** in progress
-**Progress:** 9 of 20 tasks complete
+**Progress:** 10 of 20 tasks complete
 **Bob-reviewed:** yes (2026-12-01)
 **Last updated:** 2026-12-02
 
@@ -397,7 +397,7 @@ Repo `bruhaOS` (new worktree, branch `feat/1175-recordings` from `main` — Depe
 | 6 | bruhaOS recorder keys and device auth | done | 78a426a | 2026-12-02 |
 | 7 | bruhaOS upload API routes | done | bfa48d1 | 2026-12-02 |
 | 8 | Security Audit — bruhaOS device auth and upload routes | done | bruhaOS 0c38768 (fix of MEDIUM budget + LOW rate limit; 0 crit/high) | 2026-12-02 |
-| 9 | bruhaOS Recordings page, downloads, delete, Connect a computer | pending | — | — |
+| 9 | bruhaOS Recordings page, downloads, delete, Connect a computer | done | bruhaOS 45cd73a (e0df623 + review fixes) | 2026-12-02 |
 | 10 | Security Audit — Recordings page actions and download route | pending | — | — |
 | 11 | Mic capture, Linux system capture, aligner | done | caa96b6 | 2026-12-02 |
 | 12 | macOS and Windows system capture | pending | — | — |
