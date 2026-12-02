@@ -730,6 +730,40 @@ Desktop side: greenfield, self-contained except the bruhaOS API contract (above)
 - [ ] proof: manual-procedure — `### Spike results` lists every step with output; `git show --stat HEAD` lists `.gitignore` and the plan.
 **Postconditions:** Rust works on PC3 (or BLOCKED with the package list); the Opus/Ogg approach is proven; the keystore decision is recorded.
 
+### Spike results
+
+Run 2026-12-02 on PC3 (WSL2, Linux 6.18). Scratch in `tmp/spike/` (deleted at task end). No sudo used.
+
+**Step 1: rustup.** `rustup-init -y --no-modify-path --profile minimal` (downloaded from static.rust-lang.org into `tmp/spike/`). Output: `stable-x86_64-unknown-linux-gnu installed - rustc 1.100.1 (20ddd0171 2026-11-25)`; `cargo 1.100.1 (3acc79c0c 2026-11-05)`. Binaries at `~/.cargo/bin/` (not on PATH; call by absolute path). Verdict: A1 true.
+
+**Step 2: build deps.** `pkg-config --exists <pkg>` per package: `webkit2gtk-4.1` NO, `ayatana-appindicator3-0.1` NO, `libpulse` NO, `librsvg-2.0` NO. `command -v`: `cmake` yes (`/usr/bin/cmake`), `cc` yes (`/usr/bin/cc`), `pkg-config` yes. Verdict: A2 false for the Tauri/Pulse dev libs (cmake and cc present, so the Opus build is unaffected, see step 3). PC3 has no passwordless sudo, so the install is the operator's. Opera approved amendment (2026-12-02): record, continue, do not return BLOCKED for it. Line escalated to the hub/operator:
+`sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libpulse-dev libxdo-dev libssl-dev pulseaudio pulseaudio-utils`
+Until it is applied, Tasks that compile Tauri (`app/src-tauri`) or `libpulse-binding` on PC3 cannot build here; `recorder-core`, the CLI, the aligner and the extension are unaffected.
+
+**Step 3: Opus 32 kbps to Ogg.** Scratch crate with `opus =0.4.0` + `ogg =0.9.2` (release build, 9.9 s). Encoder: 48 kHz mono, `Application::Audio`, `Bitrate::Bits(32000)`, 960-sample (20 ms) frames, 5 s 440 Hz sine, last frame zero-padded. Headers per RFC 7845: `OpusHead` = `"OpusHead"` + version 1 + channels 1 + pre-skip u16 LE + input rate u32 LE (48000) + gain i16 0 + mapping family 0 (19 bytes), written alone with `EndPage` and granule 0; `OpusTags` = `"OpusTags"` + vendor length u32 LE + vendor + comment count u32 LE 0, alone with `EndPage` and granule 0. Audio: one packet per frame, granule = samples written + pre-skip (pre-skip 312 from `Encoder::get_lookahead()`), `EndPage` every 50 packets (1 s per page), `EndStream` on the last. Output: `wrote sine.ogg: pre_skip=312 frames=250 samples=240000`, 20873 bytes (about 4.2 kB/s, consistent with 32 kbps).
+`ffprobe -v error -show_entries stream=codec_name,sample_rate,channels:format=duration -of json sine.ogg` →
+`"codec_name": "opus", "sample_rate": "48000", "channels": 1`, `"duration": "5.006500"` (4.9 to 5.1 s: PASS; the 6.5 ms over 5 s is the 312-sample pre-skip that ffprobe counts in the container duration).
+`ffmpeg -v error -i sine.ogg -f null -` → no output, exit 0.
+Verdict: PASS. Facts for Task 2/11: (a) `opus` 0.4.0 links `opusic-sys` 0.7.9, which builds libopus from source with cmake + cc (no system libopus needed); the plan text "via `audiopus_sys`" is wrong, the build requirement (cmake + cc) is unchanged. (b) A 1 s page cadence is what makes step 4 work. (c) Granule position must include pre-skip.
+
+**Step 4: crash safety.** `head -c 12523 sine.ogg > sine-trunc.ogg` (60% of 20873). `ffmpeg -v error -i sine-trunc.ogg -f null -` → no output, exit 0. `ffprobe format=duration` → `2.006500`. Decoder log: `Duration: 00:00:02.01 ... audio:187KiB`. Verdict: a file cut mid-write decodes cleanly up to the last complete page (2 s of the 5 s file; the third 1 s page was incomplete). Loss on a crash is bounded by the page length (1 s). Keep `EndPage` flushes about every 1 s in the real writer.
+
+**Step 5: `interprocess` local socket.** `interprocess =2.4.11`, `GenericNamespaced` name (abstract socket on Linux), `ListenerOptions::create_sync`, server thread accepts one connection and acks each JSON line, client thread sends 100 lines and reads 100 acks. Output: `sent=100 acks=100 server_received=100 elapsed_ms=5.42`. Verdict: PASS, 100/100 round trips. Only the Linux abstract-socket path was exercised; the macOS and Windows name mapping is UNVERIFIED on PC3. Note for Task 14: check `GenericNamespaced::is_supported()` at runtime and fall back to `GenericFilePath` in the app data dir where it is false, and keep the name stable.
+
+**Step 6: `keyring`.** crates.io API: `keyring` 4.2.0, released 2026-08-29, licence `MIT OR Apache-2.0`, 44.9 M downloads, repo `open-source-cooperative/keyring-rs`, not yanked; maintained (4.1.4 to 4.2.0 within 2026-07-06 to 2026-08-29). Version 4 is a thin wrapper over `keyring-core` plus separate store crates; the default (v1) feature keeps the old `Entry` API. Store/read on PC3 (`Entry::new("bruha-spike-1175", "recorder-key")`) → `keyring Entry::new FAILED: NoDefaultStore` (headless WSL, no Secret Service/D-Bus: expected). Decision: **use `keyring` on macOS and Windows with a 0600 file fallback when no backend exists (always on Linux without a Secret Service, which includes PC3).** Prefer `keyring-core` + `apple-native-keyring-store` + `windows-native-keyring-store` (per-target dependencies) over the `keyring` v1 feature, so the Linux build does not pull `zbus`/`secret-service` for a path that falls back to the file anyway. The fallback file lives in the app config dir, mode 0600, created with that mode (not chmod after write), holds only the recorder key.
+
+**Step 7: advisories.** `cargo install cargo-audit --locked` → cargo-audit 0.23.0 (1 m 10 s; this build also compiled `reqwest` 0.13.5 from source with its own TLS features). Scratch lockfile with every Tech Stack crate pinned exactly (`tauri` 2.13.0 + `tray-icon`, `tauri-plugin-single-instance` 2.5.5, `tauri-plugin-notification` 2.8.1, `cpal` 0.18.2, `cidre` 0.30.1, `libpulse-binding` 2.30.1, `opus` 0.4.0, `ogg` 0.9.2, `rubato` 5.1.0, `interprocess` 2.4.11, `dirs` 7.0.0, `reqwest` 0.13.5, `keyring` 4.2.0): 554 packages locked. First attempt failed: **`reqwest` 0.13.5 has no feature `rustls-tls`** (`help: available features: ... blocking, json, rustls, rustls-no-provider, native-tls ...`). The lockfile resolved with `features = ["blocking", "rustls", "json"]`. `cargo audit --file Cargo.lock` against 1594 advisories (RustSec DB fetched 2026-12-02): **0 vulnerabilities, 0 critical/high.** 4 warnings, all "unmaintained", no fixed upgrade exists:
+- `chrono` 0.4.45, RUSTSEC-2026-0543 (target-gated, not in the Linux dependency tree; reached on another OS target)
+- `zbus_names` 4.3.5, RUSTSEC-2026-0371
+- `zvariant` 5.15.1, RUSTSEC-2026-0370
+- `zvariant_derive` 5.15.1, RUSTSEC-2026-0372
+
+`cargo tree -i zvariant` shows the zbus 5 family comes in through `tauri-plugin-notification` 2.8.1 and `tauri-plugin-single-instance` 2.5.5 (and `keyring`'s Secret Service store), so dropping `keyring`'s Linux store does not remove them. Verdict: no BLOCKED. Unmaintained-only warnings are accepted and listed here; Task 19's `cargo audit` release-checklist step should expect these four IDs.
+
+**Plan corrections found (for Opera, as PLAN_AMENDMENTs in the completion return):** (1) Tech Stack line 26: `reqwest` features must be `blocking`, `rustls`, `json` (not `rustls-tls`); Task 16 affected. (2) Native Modules line 92: `opus` links `opusic-sys`, not `audiopus_sys`. (3) Task 1 step 6 decision recorded above (per-target store crates, file fallback on Linux).
+
+**Verdicts by step:** 1 PASS · 2 deps missing (line recorded, amended no-BLOCK) · 3 PASS · 4 PASS · 5 PASS · 6 decided · 7 PASS (0 vulnerabilities).
+
 ## Task 2: Recorder core walking skeleton — encoder, naming, manifest, synthetic CLI
 
 **Repo / branch:** `bruha-meeting-recorder` / `worktree-spoke-1175-meeting-recorder`
