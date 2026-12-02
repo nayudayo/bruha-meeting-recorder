@@ -383,14 +383,14 @@ Repo `bruhaOS` (new worktree, branch `feat/1175-recordings` from `main` — Depe
 ## Status
 
 **State:** in progress
-**Progress:** 1 of 20 tasks complete
+**Progress:** 2 of 20 tasks complete
 **Bob-reviewed:** yes (2026-12-01)
 **Last updated:** 2026-12-02
 
 | # | Task | State | Commit | Date |
 |---|------|-------|--------|------|
 | 1 | Feasibility spike and toolchain | done | 4539c2f | 2026-12-02 |
-| 2 | Recorder core walking skeleton: encoder, naming, manifest, synthetic CLI | pending | — | — |
+| 2 | Recorder core walking skeleton: encoder, naming, manifest, synthetic CLI | done | 4dd0be7 | 2026-12-02 |
 | 3 | Clock, state machine, pause/resume, sidecar writers | pending | — | — |
 | 4 | Preview file for the tray UI and Recordings page | pending | — | — |
 | 5 | bruhaOS migration for recordings and recorder keys | pending | — | — |
