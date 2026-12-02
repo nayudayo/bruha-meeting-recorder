@@ -302,6 +302,12 @@ pub fn scan(root: &Path, log: &Logger) -> Vec<RecoveredRecording> {
             continue;
         }
         match recover(&dir, &manifest_path, manifest) {
+            // A recording with no readable audio is marked Interrupted (so it is not scanned
+            // again) but never queued: there is nothing to upload.
+            Ok(done) if done.manifest.tracks.is_empty() => log.warn(&format!(
+                "recovery: {} has no readable audio and was not queued",
+                dir.display()
+            )),
             Ok(done) => found.push(done),
             Err(e) => log.error(&format!("recovery: {} could not be recovered: {e}", dir.display())),
         }
@@ -441,6 +447,22 @@ mod tests {
         let on_disk: RecordingManifest = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
         assert_eq!(on_disk.status, ManifestStatus::Interrupted);
         assert!(scan(&root, &Logger::default()).is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_recording_with_no_audio_is_marked_but_never_queued() {
+        let root = temp_dir();
+        let base = "2026-12-01 14.30 Empty";
+        let dir = root.join(base);
+        fs::create_dir_all(&dir).unwrap();
+        let manifest_path = dir.join(naming::manifest_file(base));
+        manifest::write_atomic(&manifest_path, &recording_manifest("2026-12-01T14:30:00+08:00", vec![])).unwrap();
+
+        assert!(scan(&root, &Logger::default()).is_empty());
+        let on_disk: RecordingManifest = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        assert_eq!(on_disk.status, ManifestStatus::Interrupted);
+        assert!(scan(&root, &Logger::default()).is_empty(), "and it is not scanned again");
         fs::remove_dir_all(&root).unwrap();
     }
 

@@ -297,7 +297,15 @@ fn spawn_refresh_loop(
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            open_settings(app);
+            // Before consent the consent window is the only window.
+            let consented = app
+                .try_state::<SharedState>()
+                .is_none_or(|s| lock(&s).engine.settings().consent_acknowledged);
+            if consented {
+                open_settings(app);
+            } else {
+                open_consent(app);
+            }
         }))
         .plugin(tauri_plugin_notification::init())
         .invoke_handler(tauri::generate_handler![get_settings, save_settings, set_key, ack_consent])

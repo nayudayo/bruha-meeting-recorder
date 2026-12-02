@@ -222,6 +222,13 @@ fn idle_entries(status: &TrayStatus, os: Os) -> Vec<Entry> {
         Some(Alert::DesktopDenied) => {
             return problem("⚠ Can't save to the Desktop".into(), desktop_reason(os), Some((MenuAction::OpenLogs, "Open logs folder")));
         }
+        Some(Alert::SaveIncomplete) => {
+            return problem(
+                "⚠ Recording not finished saving".into(),
+                "It will finish the next time Bruha Recorder starts.",
+                Some((MenuAction::OpenRecordings, "Open recordings folder")),
+            );
+        }
         Some(Alert::MeetingSilent) => {
             return problem("⚠ Meeting audio is silent".into(), silent_reason(os), Some((MenuAction::OpenLogs, "Open logs folder")));
         }
@@ -307,7 +314,11 @@ pub fn icon_kind(status: &TrayStatus) -> IconKind {
         StateLabel::Idle => {
             let uploading = status.upload.as_ref().is_some_and(|u| matches!(u.phase, UploadPhase::Uploading { .. }));
             let problem = status.upload.is_some() && !uploading;
-            if matches!(status.alert, Some(Alert::DesktopDenied | Alert::MeetingSilent)) || problem {
+            if matches!(
+                status.alert,
+                Some(Alert::DesktopDenied | Alert::MeetingSilent | Alert::SaveIncomplete)
+            ) || problem
+            {
                 IconKind::Warning
             } else if uploading {
                 IconKind::Uploading
@@ -577,6 +588,16 @@ mod tests {
         assert_eq!(silent[1], "Allow System Audio Recording in System Settings.");
         let silent_win = texts(&menu_entries(&with_alert(Alert::MeetingSilent), Os::Windows));
         assert!(silent_win[1].contains("Windows Settings › Privacy"), "{}", silent_win[1]);
+    }
+
+    #[test]
+    fn an_unfinished_save_says_when_it_will_finish_and_points_at_the_folder() {
+        let s = with_alert(Alert::SaveIncomplete);
+        let v = texts(&menu_entries(&s, Os::Mac));
+        assert_eq!(v[0], "⚠ Recording not finished saving");
+        assert_eq!(v[1], "It will finish the next time Bruha Recorder starts.");
+        assert_eq!(v[2], "Open recordings folder");
+        assert_eq!(icon_kind(&s), IconKind::Warning);
     }
 
     #[test]

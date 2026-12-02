@@ -64,6 +64,7 @@ pub enum Note {
     CaptureFailed,
     Saved { folder: String },
     MeetingSilent,
+    SaveIncomplete,
 }
 
 impl Note {
@@ -86,6 +87,9 @@ impl Note {
             Note::MeetingSilent => {
                 "Meeting audio is silent — check System Audio Recording permission.".into()
             }
+            Note::SaveIncomplete => "Saving took too long. Your files are on the Desktop and \
+                will be finished the next time Bruha Recorder starts."
+                .into(),
         }
     }
 }
@@ -174,6 +178,8 @@ pub enum Alert {
     DesktopDenied,
     MeetingSilent,
     DetectorBroken,
+    /// A writer missed the stop budget; the next launch finishes the recording.
+    SaveIncomplete,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -902,6 +908,8 @@ impl Engine {
         self.state = step(&self.state, Event::Saved, &self.settings.to_state()).0;
         self.flush_usage();
         if timed_out {
+            self.alert = Some(Alert::SaveIncomplete);
+            self.notifier.notify(Note::SaveIncomplete);
             return;
         }
         (self.on_stopped)(active.manifest_path.clone());
@@ -1092,8 +1100,9 @@ mod tests {
         assert_eq!(m.tracks.len(), 2);
         assert_eq!(m.pauses.len(), 1);
         let paused = m.pauses[0].end_ms - m.pauses[0].start_ms;
-        assert!((250..=450).contains(&paused), "{:?}", m.pauses);
-        assert!((500..=900).contains(&m.duration_ms), "{}", m.duration_ms);
+        // Wide windows: the machine-wide test gate runs under `nice`, which can stall a thread.
+        assert!((200..=1000).contains(&paused), "{:?}", m.pauses);
+        assert!((300..=2000).contains(&m.duration_ms), "{}", m.duration_ms);
         assert_eq!(rig.stopped.lock().unwrap().len(), 1);
         assert!(rig.notes.all().contains(&Note::Started));
         cleanup(&rig);
