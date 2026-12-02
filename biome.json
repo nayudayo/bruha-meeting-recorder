@@ -1,0 +1,6 @@
+{
+  "formatter": { "indentStyle": "space", "indentWidth": 2 },
+  "files": {
+    "includes": ["**", "!**/target", "!**/node_modules", "!**/dist", "!**/tmp", "!docs"]
+  }
+}

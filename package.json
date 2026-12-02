@@ -1,0 +1,8 @@
+{
+  "name": "bruha-meeting-recorder",
+  "private": true,
+  "packageManager": "pnpm@10",
+  "scripts": {
+    "lint": "biome check ."
+  }
+}
