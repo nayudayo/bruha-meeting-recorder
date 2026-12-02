@@ -120,6 +120,7 @@ impl Bridge {
     /// Meet-sourced recording was actually stopped, never for a manual recording or an idle app.
     pub fn poll_due<E: BridgeEngine>(&mut self, engine: &mut E, now: Instant) {
         for session in self.liveness.due(now) {
+            engine.meets_mut().call_ended(&session);
             let effects = engine.handle_host_gone(session);
             if effects.contains(&Effect::StopAndSave) {
                 engine.chrome_closed();
@@ -162,7 +163,7 @@ impl Bridge {
             }
             MsgKind::CallEnded => {
                 self.liveness.ended(&session);
-                engine.meets_mut().ended(&session);
+                engine.meets_mut().call_ended(&session);
                 engine.set_detector_broken(false);
                 engine.handle(Event::MeetEnded { meet_session: session });
             }
@@ -465,6 +466,23 @@ mod tests {
         bridge.poll_due(&mut engine, t0 + Duration::from_secs(120));
         assert!(engine.host_gone_calls.is_empty());
         assert_eq!(engine.notifications, 0);
+    }
+
+    #[test]
+    fn a_stop_mark_outlives_a_closed_connection_and_ends_with_the_call_or_its_grace() {
+        let t0 = Instant::now();
+        let (mut bridge, mut engine) = (Bridge::new(), FakeEngine::default());
+        send(&mut bridge, &mut engine, 1, &msg("call_started", ""));
+        engine.meets.stop_by_user("abc-defg-hij");
+        bridge.closed(&mut engine, 1, t0);
+        assert!(engine.meets.is_stopped_by_user("abc-defg-hij"), "a service-worker restart keeps it");
+
+        bridge.poll_due(&mut engine, t0 + Duration::from_secs(31));
+        assert!(!engine.meets.is_stopped_by_user("abc-defg-hij"), "the grace ran out: the call is gone");
+
+        engine.meets.stop_by_user("abc-defg-hij");
+        send(&mut bridge, &mut engine, 2, &msg("call_ended", ""));
+        assert!(!engine.meets.is_stopped_by_user("abc-defg-hij"), "call_ended clears it");
     }
 
     #[test]

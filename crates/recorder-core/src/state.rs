@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::Instant;
 
 use uuid::Uuid;
@@ -74,6 +75,8 @@ pub enum Reason {
     NotPaused,
     OtherSession,
     ManualStopsManually,
+    /// The user stopped this Meet call's recording; the extension keeps re-announcing the open call.
+    StoppedByUser,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,6 +275,10 @@ struct OpenMeet {
 #[derive(Debug, Clone, Default)]
 pub struct ActiveMeets {
     open: Vec<OpenMeet>,
+    /// Calls whose recording the user stopped while the call was still open. The extension re-sends
+    /// `call_started` while a call stays open, so without this a Stop would be undone by the next
+    /// heartbeat. Cleared only when the call really ends, not when a connection drops.
+    stopped_by_user: HashSet<String>,
 }
 
 impl ActiveMeets {
@@ -303,8 +310,26 @@ impl ActiveMeets {
         }
     }
 
+    /// Takes the call off the open list. Keeps the stopped-by-user mark: a dropped connection is not
+    /// the end of the call (the extension re-announces after a service-worker restart).
     pub fn ended(&mut self, meet_session: &str) {
         self.open.retain(|m| m.session != meet_session);
+    }
+
+    /// The call really ended (the extension said so, or the host stayed gone past its grace).
+    /// Forgets the call completely, so the same code can start a recording again later.
+    pub fn call_ended(&mut self, meet_session: &str) {
+        self.ended(meet_session);
+        self.stopped_by_user.remove(meet_session);
+    }
+
+    /// The user stopped the recording bound to this call.
+    pub fn stop_by_user(&mut self, meet_session: &str) {
+        self.stopped_by_user.insert(meet_session.to_string());
+    }
+
+    pub fn is_stopped_by_user(&self, meet_session: &str) -> bool {
+        self.stopped_by_user.contains(meet_session)
     }
 
     /// The title most recently reported by any open session.
@@ -712,6 +737,25 @@ mod tests {
         meets.title("ghost", "Boo", t0);
         assert_eq!(meets.latest_title(), None);
         assert_eq!(meets.bind_for_manual(), (None, None));
+    }
+
+    #[test]
+    fn a_stop_mark_survives_a_dropped_connection_but_not_the_end_of_the_call() {
+        let t0 = Instant::now();
+        let mut meets = ActiveMeets::new();
+        meets.started("abc-defg-hij", None, t0);
+        meets.stop_by_user("abc-defg-hij");
+        meets.ended("abc-defg-hij");
+        assert!(meets.is_stopped_by_user("abc-defg-hij"), "a closed connection keeps the mark");
+        meets.call_ended("abc-defg-hij");
+        assert!(!meets.is_stopped_by_user("abc-defg-hij"));
+    }
+
+    #[test]
+    fn a_stop_mark_is_per_call() {
+        let mut meets = ActiveMeets::new();
+        meets.stop_by_user("abc-defg-hij");
+        assert!(!meets.is_stopped_by_user("zzz-yyyy-xxx"));
     }
 
     #[test]

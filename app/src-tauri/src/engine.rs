@@ -27,7 +27,7 @@ use recorder_core::messages::{ExtensionMessage, MsgKind};
 use recorder_core::naming::{self, TrackKind};
 use recorder_core::sidecar::SpeakerLog;
 use recorder_core::state::{
-    ActiveMeets, Effect, Event, NotifyKind, Session, State, accept_speaker_event, step,
+    ActiveMeets, Effect, Event, NotifyKind, Reason, Session, State, accept_speaker_event, step,
 };
 use recorder_core::usage::Usage;
 
@@ -480,6 +480,25 @@ impl Engine {
     }
 
     fn handle_for(&mut self, event: Event, reason: &'static str) -> Vec<Effect> {
+        // The extension re-announces an open call every few seconds. A recording the user stopped
+        // must not restart from that, so a Stop marks the call it was bound to, and a later
+        // MeetStarted for a marked call is ignored until the call really ends.
+        match &event {
+            Event::Stop => {
+                if let State::Recording { session } | State::Paused { session } = &self.state {
+                    if let Some(code) = session.meet_session.clone() {
+                        self.meets.stop_by_user(&code);
+                    }
+                }
+            }
+            Event::MeetStarted { meet_session, .. }
+                if matches!(self.state, State::Idle)
+                    && self.meets.is_stopped_by_user(meet_session) =>
+            {
+                return vec![Effect::Ignore(Reason::StoppedByUser)];
+            }
+            _ => {}
+        }
         self.stop_reason = reason;
         let consent = self.settings.to_state();
         let (next, effects) = step(&self.state, event, &consent);
@@ -1251,6 +1270,66 @@ mod tests {
         assert_eq!(m.source, Source::Meet);
         assert_eq!(on.engine.usage.total("recordings_stopped.call_ended"), 1);
         cleanup(&on);
+    }
+
+    #[test]
+    fn a_recording_the_user_stopped_does_not_restart_from_the_calls_heartbeat() {
+        let call = |code: &str| Event::MeetStarted {
+            meet_session: code.into(),
+            title: "Weekly sync".into(),
+        };
+        let mut rig = rig_with(Settings { meet_auto_start: true, ..consented() }, |_| {});
+        rig.engine.handle(call("abc-defg-hij"));
+        assert!(matches!(rig.engine.state(), State::Recording { .. }));
+        thread::sleep(Duration::from_millis(100));
+        rig.engine.handle(Event::Stop);
+        assert_eq!(rig.engine.state(), &State::Idle);
+        let starts = rig.starts.load(Ordering::SeqCst);
+
+        // The extension re-sends call_started while the call stays open.
+        for _ in 0..3 {
+            let effects = rig.engine.handle(call("abc-defg-hij"));
+            assert_eq!(effects, vec![Effect::Ignore(Reason::StoppedByUser)]);
+        }
+        assert_eq!(rig.engine.state(), &State::Idle);
+        assert_eq!(rig.starts.load(Ordering::SeqCst), starts, "no capture was opened");
+
+        // Another call is not affected.
+        rig.engine.handle(call("zzz-yyyy-xxx"));
+        assert!(matches!(rig.engine.state(), State::Recording { .. }));
+        thread::sleep(Duration::from_millis(100));
+        rig.engine.handle(Event::MeetEnded { meet_session: "zzz-yyyy-xxx".into() });
+        assert_eq!(rig.engine.state(), &State::Idle);
+
+        // A manual start still works while the call is suppressed.
+        rig.engine.manual_start();
+        assert!(matches!(rig.engine.state(), State::Recording { .. }));
+        thread::sleep(Duration::from_millis(100));
+        rig.engine.handle(Event::Stop);
+        assert_eq!(rig.engine.state(), &State::Idle);
+
+        // A dropped connection is not the end of the call; only call_ended is.
+        rig.engine.meets.ended("abc-defg-hij");
+        rig.engine.handle(call("abc-defg-hij"));
+        assert_eq!(rig.engine.state(), &State::Idle);
+        rig.engine.meets.call_ended("abc-defg-hij");
+        rig.engine.handle(call("abc-defg-hij"));
+        assert!(matches!(rig.engine.state(), State::Recording { .. }), "the same code records again after the call ended");
+        thread::sleep(Duration::from_millis(100));
+        rig.engine.handle(Event::MeetEnded { meet_session: "abc-defg-hij".into() });
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn an_auto_stop_does_not_mark_the_call() {
+        let call = Event::MeetStarted { meet_session: "abc-defg-hij".into(), title: "Weekly sync".into() };
+        let mut rig = rig_with(Settings { meet_auto_start: true, ..consented() }, |_| {});
+        rig.engine.handle(call.clone());
+        thread::sleep(Duration::from_millis(100));
+        rig.engine.handle_host_gone("abc-defg-hij".into());
+        assert_eq!(rig.engine.state(), &State::Idle);
+        assert!(!rig.engine.meets.is_stopped_by_user("abc-defg-hij"));
+        cleanup(&rig);
     }
 
     #[test]

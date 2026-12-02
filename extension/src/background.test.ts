@@ -42,9 +42,10 @@ interface Harness {
   navigate: (tabId: number, url: string) => void;
 }
 
-function harness(): Harness {
+/** `staleBadge` is what a previous service worker left on the toolbar icon. */
+function harness(staleBadge = ""): Harness {
   const ports: FakePort[] = [];
-  const badge = { text: "", title: "" };
+  const badge = { text: staleBadge, title: "" };
   let onContent: (msg: unknown, sender: { tab?: { id?: number } }) => void =
     () => {};
   let onRemoved: (tabId: number) => void = () => {};
@@ -361,5 +362,22 @@ describe("background", () => {
       "Specified native messaging host not found.",
     );
     warn.mockRestore();
+  });
+
+  it("sends the title again when the same meeting is left and rejoined", () => {
+    const h = harness();
+    h.fromContent(1, state("aaa-bbbb-ccc", "in_call", "Weekly sync"));
+    h.fromContent(1, state("aaa-bbbb-ccc", "not_in_call", "Weekly sync"));
+    h.fromContent(1, state("aaa-bbbb-ccc", "in_call", "Weekly sync"));
+    const titles = h.ports[0]?.kinds().filter((k) => k.startsWith("title"));
+    expect(titles).toEqual(["title:aaa-bbbb-ccc", "title:aaa-bbbb-ccc"]);
+  });
+
+  it("clears a badge a previous service worker left behind", () => {
+    const h = harness("OFF");
+    expect(h.badge.text).toBe("");
+    h.fromContent(1, state("aaa-bbbb-ccc", "in_call"));
+    h.ports[0]?.reply({ ok: true });
+    expect(h.badge.text).toBe("");
   });
 });

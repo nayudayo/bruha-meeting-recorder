@@ -319,6 +319,7 @@ export function createBackground(api: ChromeApi): Background {
       announce(tab);
     } else if (wasInCall) {
       endCall(message.session);
+      tab.titleSent = null; // leaving and rejoining the same meeting is a new session for the app
     }
     syncHeartbeat();
     updateBadge();
@@ -351,6 +352,10 @@ export function createBackground(api: ChromeApi): Background {
 
   return {
     start() {
+      // The toolbar badge outlives the service worker. After a restart `badgeShown` is false
+      // again, so clear whatever the last worker left behind instead of trusting it.
+      api.action.setBadgeText({ text: "" });
+      api.action.setTitle({ title: DEFAULT_TITLE });
       api.runtime.onMessage.addListener((raw, sender) => {
         const tabId = sender.tab?.id;
         if (tabId === undefined) return;
