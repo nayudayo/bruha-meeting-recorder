@@ -9,10 +9,18 @@ publish.workspace = true
 # libraries (ALSA, PulseAudio on Linux), so both are off by default: a plain `cargo test
 # --workspace` on a host without those libraries still builds the aligner, the silence detector
 # and the sample helpers. The Docker image builds and tests with `--features mic,system`.
+#
+# `system` picks its backend by target OS: PulseAudio (Linux), a Core Audio process tap through
+# cidre (macOS 14.2+), WASAPI loopback through cpal (Windows). The Windows backend is the cpal
+# worker, so on Windows `system` needs `mic` too; lib.rs fails the build with a message if not.
 [features]
 default = []
 mic = ["dep:cpal"]
-system = ["dep:libpulse-binding", "dep:libpulse-simple-binding"]
+system = [
+    "dep:libpulse-binding",
+    "dep:libpulse-simple-binding",
+    "dep:cidre",
+]
 
 [dependencies]
 audioadapter-buffers.workspace = true
@@ -22,7 +30,11 @@ recorder-core.workspace = true
 rubato.workspace = true
 thiserror.workspace = true
 
-# Linux system audio: PulseAudio. macOS and Windows backends arrive in Task 12.
+# Linux system audio: PulseAudio.
 [target.'cfg(target_os = "linux")'.dependencies]
 libpulse-binding = { workspace = true, optional = true }
 libpulse-simple-binding = { workspace = true, optional = true }
+
+# macOS system audio: a Core Audio process tap.
+[target.'cfg(target_os = "macos")'.dependencies]
+cidre = { workspace = true, optional = true }

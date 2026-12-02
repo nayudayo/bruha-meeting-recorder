@@ -1,0 +1,13 @@
+# cargo-audit settings. Each ignored advisory is an "unmaintained" warning with no fixed upgrade
+# (Task 1 spike, plan "Spike results" step 7), so it must not fail CI. A vulnerability, or any
+# advisory not listed here, still fails the build.
+[advisories]
+ignore = [
+    # chrono: unmaintained. Used by recorder-core for file-name timestamps.
+    "RUSTSEC-2026-0543",
+    # zbus_names, zvariant, zvariant_derive: unmaintained. They arrive with the Tauri notification
+    # and single-instance plugins in Task 13, not before.
+    "RUSTSEC-2026-0371",
+    "RUSTSEC-2026-0370",
+    "RUSTSEC-2026-0372",
+]

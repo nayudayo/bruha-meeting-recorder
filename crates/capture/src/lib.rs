@@ -4,8 +4,14 @@
 //! pushes them into a bounded [`BlockSink`], and leaves the rest to [`align::TrackAligner`], which
 //! keeps a track on the recording clock through dropped blocks, idle loopbacks and pauses.
 //!
-//! The microphone (`mic` feature, cpal) and the system-audio backend (`system` feature, PulseAudio
-//! on Linux) link native libraries and are off by default.
+//! The microphone (`mic` feature, cpal) and the system-audio backend (`system` feature: PulseAudio
+//! on Linux, a Core Audio process tap on macOS, WASAPI loopback on Windows) link native libraries
+//! and are off by default.
+
+#[cfg(all(feature = "system", target_os = "windows", not(feature = "mic")))]
+compile_error!(
+    "the `system` feature on Windows records through cpal: enable the `mic` feature as well"
+);
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,6 +27,10 @@ pub mod silence;
 
 #[cfg(all(feature = "system", target_os = "linux"))]
 pub mod linux;
+#[cfg(all(feature = "system", target_os = "macos"))]
+pub mod macos;
+#[cfg(all(feature = "system", target_os = "windows"))]
+pub mod windows;
 
 /// Every source delivers, and every track is written at, this rate.
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -133,13 +143,24 @@ pub trait AudioSource: Send {
     fn track(&self) -> TrackKind;
 }
 
-/// The system-audio source for this OS. The Linux backend needs the `system` feature.
+/// The system-audio source for this OS. Every backend needs the `system` feature.
 pub fn default_system_source() -> Result<Box<dyn AudioSource>> {
     #[cfg(all(feature = "system", target_os = "linux"))]
     {
         Ok(Box::new(linux::LinuxSystemSource::default_sink_monitor()?))
     }
-    #[cfg(not(all(feature = "system", target_os = "linux")))]
+    #[cfg(all(feature = "system", target_os = "macos"))]
+    {
+        Ok(Box::new(macos::ProcessTapSource::new()?))
+    }
+    #[cfg(all(feature = "system", target_os = "windows"))]
+    {
+        Ok(Box::new(windows::LoopbackSource::default_output()?))
+    }
+    #[cfg(not(all(
+        feature = "system",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    )))]
     {
         Err(CaptureError::Unsupported(
             "system audio capture is not built into this binary",

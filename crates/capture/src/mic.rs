@@ -22,6 +22,17 @@ pub fn downmix_to_mono(interleaved: &[f32], channels: usize) -> Vec<f32> {
         .collect()
 }
 
+/// Averages one slice per channel (non-interleaved audio) down to one channel. Planes of unequal
+/// length are cut to the shortest.
+pub fn planar_to_mono(planes: &[&[f32]]) -> Vec<f32> {
+    let Some(frames) = planes.iter().map(|p| p.len()).min() else {
+        return Vec::new();
+    };
+    (0..frames)
+        .map(|i| planes.iter().map(|p| p[i]).sum::<f32>() / planes.len() as f32)
+        .collect()
+}
+
 /// Input frames the resampler takes per call.
 const RESAMPLE_CHUNK_FRAMES: usize = 480;
 
@@ -126,25 +137,88 @@ impl StreamClock {
 #[cfg(feature = "mic")]
 pub use device::MicSource;
 
+/// The cpal worker behind the microphone and the Windows loopback. `pub(crate)` so
+/// `windows::LoopbackSource` reuses the reopen-once and stall handling instead of copying it.
 #[cfg(feature = "mic")]
-mod device {
+pub(crate) mod device {
     use std::thread::{self, JoinHandle};
     use std::time::Instant;
 
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-    use cpal::{ErrorKind, FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
+    use cpal::{
+        ErrorKind, FromSample, SampleFormat, SizedSample, Stream, StreamConfig, SupportedStreamConfig,
+    };
     use crossbeam_channel::{Receiver, Sender, bounded, select, unbounded};
     use recorder_core::naming::TrackKind;
 
     use super::{StreamClock, To48k, downmix_to_mono};
     use crate::{AudioBlock, AudioSource, BlockSink, CaptureError, Result};
 
-    /// The default input device. Opens on a worker thread, because a cpal stream is not `Send` on
-    /// every platform.
-    #[derive(Default)]
-    pub struct MicSource {
+    /// Which cpal device a worker records from.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Endpoint {
+        /// The default input device (the microphone).
+        Microphone,
+        /// The default output device opened as an input. On WASAPI cpal turns that into loopback
+        /// capture of everything the machine plays.
+        Loopback,
+    }
+
+    impl Endpoint {
+        /// What the user would call the device, for messages and manifest warnings.
+        fn noun(self) -> &'static str {
+            match self {
+                Endpoint::Microphone => "microphone",
+                Endpoint::Loopback => "system audio",
+            }
+        }
+
+        fn short(self) -> &'static str {
+            match self {
+                Endpoint::Microphone => "mic",
+                Endpoint::Loopback => "system audio",
+            }
+        }
+
+        fn track(self) -> TrackKind {
+            match self {
+                Endpoint::Microphone => TrackKind::Mic,
+                Endpoint::Loopback => TrackKind::Meeting,
+            }
+        }
+
+        fn device(self) -> Result<cpal::Device> {
+            let host = cpal::default_host();
+            let device = match self {
+                Endpoint::Microphone => host.default_input_device(),
+                Endpoint::Loopback => host.default_output_device(),
+            };
+            device.ok_or(match self {
+                Endpoint::Microphone => CaptureError::NoMicrophone,
+                Endpoint::Loopback => {
+                    CaptureError::Device("no default output device to capture".into())
+                }
+            })
+        }
+
+        fn config(self, device: &cpal::Device) -> Result<SupportedStreamConfig> {
+            let supported = match self {
+                Endpoint::Microphone => device.default_input_config(),
+                Endpoint::Loopback => device.default_output_config(),
+            };
+            supported.map_err(|e| CaptureError::Device(format!("{} config: {e}", self.noun())))
+        }
+    }
+
+    /// A cpal device recorded on a worker thread, because a cpal stream is not `Send` on every
+    /// platform.
+    pub struct CpalSource {
+        endpoint: Endpoint,
         worker: Option<Worker>,
     }
+
+    /// The default microphone.
+    pub type MicSource = CpalSource;
 
     struct Worker {
         stop: Sender<()>,
@@ -156,31 +230,40 @@ mod device {
         Fatal(String),
     }
 
-    impl MicSource {
+    impl CpalSource {
         /// Checks that a default input device exists and can report a configuration, so a missing
         /// or unusable microphone fails before the recording starts.
         pub fn default_device() -> Result<Self> {
-            let device = cpal::default_host()
-                .default_input_device()
-                .ok_or(CaptureError::NoMicrophone)?;
-            device
-                .default_input_config()
-                .map_err(|e| CaptureError::Device(format!("microphone config: {e}")))?;
-            Ok(Self::default())
+            Self::checked(Endpoint::Microphone)
+        }
+
+        /// The same check for the default output device opened as a loopback input.
+        #[cfg_attr(not(all(feature = "system", target_os = "windows")), allow(dead_code))]
+        pub(crate) fn default_loopback() -> Result<Self> {
+            Self::checked(Endpoint::Loopback)
+        }
+
+        fn checked(endpoint: Endpoint) -> Result<Self> {
+            let device = endpoint.device()?;
+            endpoint.config(&device)?;
+            Ok(Self { endpoint, worker: None })
         }
     }
 
-    impl AudioSource for MicSource {
+    impl AudioSource for CpalSource {
         fn start(&mut self, sink: BlockSink) -> Result<()> {
             if self.worker.is_some() {
-                return Err(CaptureError::Device("microphone already started".into()));
+                return Err(CaptureError::Device(format!("{} already started", self.endpoint.noun())));
             }
+            let endpoint = self.endpoint;
             let (ready_tx, ready_rx) = bounded::<Result<()>>(1);
             let (stop_tx, stop_rx) = bounded::<()>(1);
             let handle = thread::Builder::new()
-                .name("mic-capture".into())
-                .spawn(move || run(sink, ready_tx, stop_rx))
-                .map_err(|e| CaptureError::Device(format!("could not start the mic thread: {e}")))?;
+                .name(format!("{}-capture", endpoint.short().replace(' ', "-")))
+                .spawn(move || run(endpoint, sink, ready_tx, stop_rx))
+                .map_err(|e| {
+                    CaptureError::Device(format!("could not start the {} thread: {e}", endpoint.short()))
+                })?;
             match ready_rx.recv() {
                 Ok(Ok(())) => {
                     self.worker = Some(Worker { stop: stop_tx, handle });
@@ -192,7 +275,10 @@ mod device {
                 }
                 Err(_) => {
                     let _ = handle.join();
-                    Err(CaptureError::Device("the mic thread ended before it opened".into()))
+                    Err(CaptureError::Device(format!(
+                        "the {} thread ended before it opened",
+                        endpoint.short()
+                    )))
                 }
             }
         }
@@ -200,22 +286,21 @@ mod device {
         fn stop(&mut self) -> Result<()> {
             if let Some(worker) = self.worker.take() {
                 let _ = worker.stop.send(());
-                worker
-                    .handle
-                    .join()
-                    .map_err(|_| CaptureError::Device("the mic thread panicked".into()))?;
+                worker.handle.join().map_err(|_| {
+                    CaptureError::Device(format!("the {} thread panicked", self.endpoint.short()))
+                })?;
             }
             Ok(())
         }
 
         fn track(&self) -> TrackKind {
-            TrackKind::Mic
+            self.endpoint.track()
         }
     }
 
-    fn run(sink: BlockSink, ready: Sender<Result<()>>, stop: Receiver<()>) {
+    fn run(endpoint: Endpoint, sink: BlockSink, ready: Sender<Result<()>>, stop: Receiver<()>) {
         let (event_tx, event_rx) = unbounded::<StreamEvent>();
-        let mut stream = match open(&sink, &event_tx) {
+        let mut stream = match open(endpoint, &sink, &event_tx) {
             Ok(stream) => stream,
             Err(e) => {
                 let _ = ready.send(Err(e));
@@ -232,21 +317,26 @@ mod device {
                     let Ok(StreamEvent::Fatal(reason)) = event else { return };
                     drop(stream);
                     if reopened {
-                        sink.counters().note(format!("mic stopped after a second device error: {reason}"));
+                        sink.counters().note(format!(
+                            "{} stopped after a second device error: {reason}",
+                            endpoint.short()
+                        ));
                         sink.counters().mark_failed();
                         return;
                     }
                     reopened = true;
                     sink.counters().reopens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     sink.counters().note(format!(
-                        "mic stream restarted after an error ({reason}); the gap is silence"
+                        "{} stream restarted after an error ({reason}); the gap is silence",
+                        endpoint.short()
                     ));
                     // Events queued from the failed stream are stale now.
                     while event_rx.try_recv().is_ok() {}
-                    stream = match open(&sink, &event_tx) {
+                    stream = match open(endpoint, &sink, &event_tx) {
                         Ok(stream) => stream,
                         Err(e) => {
-                            sink.counters().note(format!("mic could not be reopened: {e}"));
+                            sink.counters()
+                                .note(format!("{} could not be reopened: {e}", endpoint.short()));
                             sink.counters().mark_failed();
                             return;
                         }
@@ -256,30 +346,28 @@ mod device {
         }
     }
 
-    fn open(sink: &BlockSink, events: &Sender<StreamEvent>) -> Result<Stream> {
-        let device = cpal::default_host()
-            .default_input_device()
-            .ok_or(CaptureError::NoMicrophone)?;
-        let supported = device
-            .default_input_config()
-            .map_err(|e| CaptureError::Device(format!("microphone config: {e}")))?;
+    fn open(endpoint: Endpoint, sink: &BlockSink, events: &Sender<StreamEvent>) -> Result<Stream> {
+        let device = endpoint.device()?;
+        let supported = endpoint.config(&device)?;
         let format = supported.sample_format();
         let config: StreamConfig = supported.into();
+        let noun = endpoint.noun();
         let stream = match format {
-            SampleFormat::F32 => build::<f32>(&device, config, sink, events),
-            SampleFormat::I16 => build::<i16>(&device, config, sink, events),
-            SampleFormat::U16 => build::<u16>(&device, config, sink, events),
+            SampleFormat::F32 => build::<f32>(noun, &device, config, sink, events),
+            SampleFormat::I16 => build::<i16>(noun, &device, config, sink, events),
+            SampleFormat::U16 => build::<u16>(noun, &device, config, sink, events),
             other => Err(CaptureError::Device(format!(
-                "microphone sample format {other} is not supported"
+                "{noun} sample format {other} is not supported"
             ))),
         }?;
         stream
             .play()
-            .map_err(|e| CaptureError::Device(format!("microphone could not start: {e}")))?;
+            .map_err(|e| CaptureError::Device(format!("{noun} could not start: {e}")))?;
         Ok(stream)
     }
 
     fn build<T>(
+        noun: &str,
         device: &cpal::Device,
         config: StreamConfig,
         sink: &BlockSink,
@@ -324,7 +412,7 @@ mod device {
                 },
                 None,
             )
-            .map_err(|e| CaptureError::Device(format!("microphone stream: {e}")))
+            .map_err(|e| CaptureError::Device(format!("{noun} stream: {e}")))
     }
 }
 
@@ -352,6 +440,25 @@ mod tests {
     #[test]
     fn stereo_frames_average_to_mono() {
         assert_eq!(downmix_to_mono(&[1.0, 0.0, 0.5, 0.5, -1.0, 1.0], 2), vec![0.5, 0.5, 0.0]);
+    }
+
+    #[test]
+    fn planar_channels_average_to_mono() {
+        let left = [1.0, 0.0, 0.5];
+        let right = [0.0, 0.0, 0.5];
+        assert_eq!(planar_to_mono(&[&left, &right]), vec![0.5, 0.0, 0.5]);
+    }
+
+    #[test]
+    fn planar_planes_of_unequal_length_use_the_shortest() {
+        let long: &[f32] = &[1.0, 1.0, 1.0];
+        let short: &[f32] = &[1.0, 1.0];
+        assert_eq!(planar_to_mono(&[long, short]), vec![1.0, 1.0]);
+    }
+
+    #[test]
+    fn no_planes_make_no_samples() {
+        assert!(planar_to_mono(&[]).is_empty());
     }
 
     #[test]

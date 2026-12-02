@@ -16,6 +16,7 @@ RUN apt-get update \
         libpulse-dev pulseaudio pulseaudio-utils \
         libasound2-dev libasound2-plugins \
         ffmpeg xvfb \
+        gcc-mingw-w64-x86-64 \
     && rm -rf /var/lib/apt/lists/*
 
 # Node (tarball from nodejs.org; Node 25+ ships no corepack) and pnpm from npm.
@@ -34,6 +35,8 @@ RUN if id ubuntu >/dev/null 2>&1; then userdel -r ubuntu; fi \
     && chown builder:builder /cargo /cargo-target /work
 
 # Rust: toolchain in /opt (read-only at run time), registry and target cache in named volumes.
+# The Windows GNU target (with mingw above) lets `cargo check --target x86_64-pc-windows-gnu`
+# compile-check the Windows capture backend here. macOS cannot be checked from Linux.
 ENV RUSTUP_HOME=/opt/rustup \
     CARGO_HOME=/opt/cargo
 RUN arch="$(uname -m)" \
@@ -41,6 +44,7 @@ RUN arch="$(uname -m)" \
     && chmod +x /tmp/rustup-init \
     && /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain "${RUST_VERSION}" \
     && rm /tmp/rustup-init \
+    && /opt/cargo/bin/rustup target add x86_64-pc-windows-gnu \
     && chmod -R a+rX /opt/rustup /opt/cargo
 
 ENV PATH=/opt/cargo/bin:$PATH \

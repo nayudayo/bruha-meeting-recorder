@@ -1,0 +1,57 @@
+# Compile and unit-test the recorder crates on every OS the recorder ships on (plan Task 12, D7 A).
+# macOS and Windows have no local machine, so this run is the compile proof for their system-audio
+# backends. The `bundle` job (installers, bundled native host) is added in Task 14.
+name: build
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, windows-latest, ubuntu-22.04]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install ${{ env.RUST_VERSION }} --profile minimal
+          rustup default ${{ env.RUST_VERSION }}
+          rustc --version
+          cargo --version
+
+      - name: Linux system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpulse-dev libasound2-dev pkg-config cmake ffmpeg
+
+      - uses: Swatinem/rust-cache@v2
+
+      # The capture features turn on the real backend for each OS: PulseAudio on Linux, the Core
+      # Audio process tap on macOS, WASAPI loopback on Windows. No runner has an audio device, so
+      # the tests cover everything except the device itself.
+      - name: Test recorder-core and capture
+        run: cargo test -p recorder-core -p capture --features capture/mic,capture/system
+
+      # The advisory database is the same on every OS and the lockfile covers all of them, so one
+      # leg audits. Warnings fail the job so a new "unmaintained" advisory is seen; the known ones
+      # are listed with reasons in .cargo/audit.toml.
+      - name: Audit dependencies
+        if: runner.os == 'Linux'
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit --deny warnings
