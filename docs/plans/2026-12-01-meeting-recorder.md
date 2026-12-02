@@ -619,8 +619,8 @@ See `bruhaOS/web/DESIGN.md` — all tokens apply to the Recordings page and (D9 
 **Interactions & expected outcomes:** (re-run `web/playwright/recordingsSeed.mjs` before each exercise round — delete-own and revoke-key change seeded rows)
 - open-connect-dialog → key dialog visible.
 - connect-name-empty (empty-required) → inline name error visible, no key shown.
-- create-key-double-submit (double-submit) → one secret shown, key list grows by exactly one.
-- revoke-key → the seeded staff2 key leaves the list.
+- revoke-key → the seeded staff2 key leaves the list (key list empty). Runs before create-key-double-submit (amended 2026-12-02: the dialog content is not mounted while closed, so a count delta has no baseline, and two keys would leave two Revoke buttons).
+- create-key-double-submit (double-submit) → one secret shown, exactly one key in the list.
 - download-mic → download route answers 303.
 - delete-cancel → dialog closes, row count unchanged.
 - delete-own (staff2's seeded recording) → row count drops by one. The follow-up "download of the deleted file returns 404" is asserted in Task 18 step 4 (the exercise tier cannot address a row that is gone).
@@ -638,8 +638,8 @@ See `bruhaOS/web/DESIGN.md` — all tokens apply to the Recordings page and (D9 
   "interactions": [
     { "name": "open-connect-dialog", "route": "/recordings", "steps": [ { "click": "[data-testid=\"recordings-connect\"]" } ], "expect": [ { "visible": "[data-testid=\"recorder-key-dialog\"]" } ] },
     { "name": "connect-name-empty", "route": "/recordings", "edgeCase": "empty-required", "steps": [ { "click": "[data-testid=\"recordings-connect\"]" }, { "click": "[data-testid=\"recorder-key-create\"]" } ], "expect": [ { "visible": "[data-testid=\"recorder-key-name-error\"]" }, { "hidden": "[data-testid=\"recorder-key-secret\"]" } ] },
-    { "name": "create-key-double-submit", "route": "/recordings", "edgeCase": "double-submit", "steps": [ { "click": "[data-testid=\"recordings-connect\"]" }, { "fill": ["[data-testid=\"recorder-key-name\"]", "E2E laptop"] }, { "doubleClick": "[data-testid=\"recorder-key-create\"]" } ], "expect": [ { "count": ["[data-testid=\"recorder-key-secret\"]", 1] }, { "countDelta": ["[data-testid=\"recorder-key-item\"]", 1] } ] },
-    { "name": "revoke-key", "route": "/recordings", "steps": [ { "click": "[data-testid=\"recordings-connect\"]" }, { "click": "[data-testid=\"recorder-key-revoke\"]" } ], "expect": [ { "countDelta": ["[data-testid=\"recorder-key-item\"]", -1] } ] },
+    { "name": "revoke-key", "route": "/recordings", "steps": [ { "click": "[data-testid=\"recordings-connect\"]" }, { "click": "[data-testid=\"recorder-key-revoke\"]" } ], "expect": [ { "count": ["[data-testid=\"recorder-key-item\"]", 0] } ] },
+    { "name": "create-key-double-submit", "route": "/recordings", "edgeCase": "double-submit", "steps": [ { "click": "[data-testid=\"recordings-connect\"]" }, { "fill": ["[data-testid=\"recorder-key-name\"]", "E2E laptop"] }, { "doubleClick": "[data-testid=\"recorder-key-create\"]" } ], "expect": [ { "count": ["[data-testid=\"recorder-key-secret\"]", 1] }, { "count": ["[data-testid=\"recorder-key-item\"]", 1] } ] },
     { "name": "download-mic", "route": "/recordings", "steps": [ { "click": "[data-testid=\"download-mic\"]" } ], "expect": [ { "response": { "urlPattern": "/recording-files/[^/]+/[^/]+$", "status": 303 } } ] },
     { "name": "delete-cancel", "route": "/recordings", "steps": [ { "click": "[data-testid=\"recording-menu\"][data-owner=\"self\"]" }, { "click": "[data-testid=\"recording-delete\"]" }, { "click": "[data-testid=\"delete-cancel\"]" } ], "expect": [ { "hidden": "[data-testid=\"delete-dialog\"]" }, { "countDelta": ["[data-testid=\"recording-row\"]", 0] } ] },
     { "name": "delete-own", "route": "/recordings", "steps": [ { "click": "[data-testid=\"recording-menu\"][data-owner=\"self\"]" }, { "click": "[data-testid=\"recording-delete\"]" }, { "click": "[data-testid=\"delete-confirm\"]" } ], "expect": [ { "countDelta": ["[data-testid=\"recording-row\"]", -1] } ] }
