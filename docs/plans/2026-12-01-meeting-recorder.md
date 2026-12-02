@@ -383,7 +383,7 @@ Repo `bruhaOS` (new worktree, branch `feat/1175-recordings` from `main` — Depe
 ## Status
 
 **State:** in progress
-**Progress:** 11 of 20 tasks complete (Task 12 awaiting Mac/Windows live check)
+**Progress:** 12 of 20 tasks complete (Task 12 awaiting Mac/Windows live check)
 **Bob-reviewed:** yes (2026-12-01)
 **Last updated:** 2026-12-02
 
@@ -401,7 +401,7 @@ Repo `bruhaOS` (new worktree, branch `feat/1175-recordings` from `main` — Depe
 | 10 | Security Audit — Recordings page actions and download route | done | bruhaOS da5e770 (fix of MEDIUM download extension; 0 crit/high) | 2026-12-02 |
 | 11 | Mic capture, Linux system capture, aligner | done | caa96b6 | 2026-12-02 |
 | 12 | macOS and Windows system capture | pending-operator-verification | 58d48c9 | 2026-12-02 |
-| 13 | Tauri tray app, consent, settings, recovery | pending | — | — |
+| 13 | Tauri tray app, consent, settings, recovery | done | 1993c9b | 2026-12-02 |
 | 14 | Native Messaging host, local socket bridge, liveness, bundling | pending | — | — |
 | 15 | Chrome extension: call detection, title, caption speakers | pending | — | — |
 | 16 | Desktop upload worker | pending | — | — |
