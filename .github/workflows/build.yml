@@ -22,7 +22,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, windows-latest, ubuntu-22.04]
+        # macos-15 is the CI image, not the supported floor: the recorder needs macOS 14.2+ at run
+        # time (D11). GitHub no longer provides macos-14 (job annotation, run 46848084789).
+        os: [macos-15, windows-latest, ubuntu-22.04]
     steps:
       - uses: actions/checkout@v4
 
