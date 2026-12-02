@@ -325,4 +325,41 @@ describe("background", () => {
     h.fromContent(1, { type: "nonsense" } as unknown as ContentMessage);
     expect(h.ports).toHaveLength(0);
   });
+
+  it("does not flash OFF for a new call after the port closed between calls", () => {
+    const h = harness();
+    h.fromContent(1, state("aaa-bbbb-ccc", "in_call"));
+    h.fromContent(1, state("aaa-bbbb-ccc", "not_in_call"));
+    h.ports[0]?.drop();
+    h.fromContent(2, state("ddd-eeee-fff", "in_call"));
+    expect(h.ports).toHaveLength(2);
+    expect(h.badge.text).toBe("");
+    h.ports[1]?.reply({ ok: false, error: "app_not_running" });
+    expect(h.badge.text).toBe("OFF");
+  });
+
+  it("does not carry an old OFF into the next call", () => {
+    const h = harness();
+    h.fromContent(1, state("aaa-bbbb-ccc", "in_call"));
+    h.ports[0]?.drop();
+    expect(h.badge.text).toBe("OFF");
+    h.fromContent(1, state("aaa-bbbb-ccc", "not_in_call"));
+    h.fromContent(2, state("ddd-eeee-fff", "in_call"));
+    expect(h.badge.text).toBe("");
+  });
+
+  it("logs why the host disconnected, so a misregistered host can be diagnosed", () => {
+    const h = harness();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    h.fromContent(1, state("aaa-bbbb-ccc", "in_call"));
+    h.api.runtime.lastError = {
+      message: "Specified native messaging host not found.",
+    };
+    h.ports[0]?.drop();
+    expect(warn).toHaveBeenCalledWith(
+      "Bruha Recorder native host disconnected:",
+      "Specified native messaging host not found.",
+    );
+    warn.mockRestore();
+  });
 });

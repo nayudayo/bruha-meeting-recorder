@@ -63,6 +63,7 @@ export interface NativePort {
 export interface ChromeApi {
   runtime: {
     connectNative(hostName: string): NativePort;
+    lastError?: { message?: string };
     onMessage: {
       addListener(
         cb: (message: unknown, sender: { tab?: { id?: number } }) => void,
@@ -181,7 +182,8 @@ export function createBackground(api: ChromeApi): Background {
     );
 
   function updateBadge(): void {
-    const show = appDown && inCallTabs().length > 0;
+    if (inCallTabs().length === 0) appDown = false; // no open call, so an old "down" no longer applies
+    const show = appDown;
     if (show === badgeShown) return;
     badgeShown = show;
     api.action.setBadgeText({ text: show ? OFF_BADGE_TEXT : "" });
@@ -242,7 +244,7 @@ export function createBackground(api: ChromeApi): Background {
       next = api.runtime.connectNative(HOST_NAME);
     } catch (error) {
       console.warn("Bruha Recorder could not start its native host:", error);
-      appDown = true;
+      if (inCallTabs().length > 0) appDown = true;
       updateBadge();
       scheduleReconnect();
       return;
@@ -250,8 +252,15 @@ export function createBackground(api: ChromeApi): Background {
     port = next;
     next.onMessage.addListener(handleReply);
     next.onDisconnect.addListener(() => {
+      // Reading lastError tells Chrome it was handled and says why the host went away
+      // (not registered, wrong extension ID, crashed).
+      const reason = api.runtime.lastError?.message;
+      if (reason)
+        console.warn("Bruha Recorder native host disconnected:", reason);
       if (port === next) port = null;
-      appDown = true;
+      // Only a call in progress makes "app not running" worth showing. Between calls the
+      // flag stays false so the next call does not flash OFF before the first reply.
+      if (inCallTabs().length > 0) appDown = true;
       updateBadge();
       scheduleReconnect();
     });
