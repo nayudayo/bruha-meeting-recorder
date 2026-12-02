@@ -598,6 +598,26 @@ fn upload_the_wait_counts_from_the_failure_not_from_the_start_of_the_run() {
 }
 
 #[test]
+fn upload_a_retry_that_would_pass_the_deadline_is_stored_as_the_deadline_and_requeued_on_launch() {
+    let mut rig = rig(false);
+    let mut limited = reply(429, r#"{"error":"rate_limited"}"#);
+    limited.headers.push(("Retry-After".into(), "600".into()));
+    rig.server.on("POST /api/recordings", vec![limited]);
+    let id = rig.queue.items()[0].id;
+    rig.queue.set_started_at(id, Some(SystemTime::now() - Duration::from_secs(6 * 3600 - 60)));
+    let out = rig.run_at(SystemTime::now());
+    assert!(matches!(out, RunOutcome::Failed(_, ref why) if !why.contains("6 hours")), "real reason kept: {out:?}");
+    let ItemState::Failed { attempts, last_error, next_at: None } = rig.state() else {
+        panic!("not stopped: {:?}", rig.state())
+    };
+    assert_eq!(attempts, 1);
+    assert!(last_error.contains("6 hours"), "{last_error}");
+    assert_eq!(rig.queue.requeue_exhausted(), 1);
+    assert_eq!(rig.queue.items()[0].state, ItemState::Queued);
+    assert_eq!(rig.queue.items()[0].started_at, None);
+}
+
+#[test]
 fn upload_a_recording_still_failing_six_hours_after_its_first_try_stops_retrying() {
     let mut rig = rig(false);
     rig.server.on("POST /api/recordings", vec![reply(503, "{}")]);

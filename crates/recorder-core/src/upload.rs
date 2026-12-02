@@ -949,6 +949,11 @@ fn upload_one(
                 let next_at = (attempts < MAX_ATTEMPTS)
                     .then_some(failed_at + wait)
                     .filter(|at| *at <= deadline);
+                if attempts < MAX_ATTEMPTS && next_at.is_none() {
+                    // Stopped by the deadline, not the cap: stored as the deadline failure so a
+                    // launch queues it again; the real reason stays in the outcome and the log.
+                    return fail(queue, id, attempts, MSG_DEADLINE, None, Some(reason));
+                }
                 return fail(queue, id, attempts, &reason, next_at, None);
             }
             Err(Stop::Failed(reason)) => {
@@ -1329,6 +1334,23 @@ mod tests {
         assert!(matches!(launched.items()[6].state, ItemState::Failed { next_at: Some(_), .. }));
         assert_eq!(launched.next_due(now).map(|i| i.id), Some(ids[0]));
         assert_eq!(launched.requeue_exhausted(), 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn upload_launch_queues_a_failure_the_deadline_stopped_but_keeps_the_real_reason_in_the_outcome() {
+        let dir = temp_dir();
+        let mut queue = UploadQueue::new(dir.join("queue.json"));
+        queue.enqueue(PathBuf::from("/x/a - recording.json"));
+        let id = queue.items()[0].id;
+        let out = fail(&mut queue, id, 5, MSG_DEADLINE, None, Some(ERR_NO_CONNECTION.into()));
+        assert_eq!(out, RunOutcome::Failed(id, ERR_NO_CONNECTION.into()));
+        assert_eq!(
+            queue.items()[0].state,
+            ItemState::Failed { attempts: 5, last_error: MSG_DEADLINE.into(), next_at: None }
+        );
+        assert_eq!(queue.requeue_exhausted(), 1);
+        assert_eq!(queue.items()[0].state, ItemState::Queued);
         let _ = fs::remove_dir_all(dir);
     }
 
