@@ -3,7 +3,7 @@
 use crate::SAMPLE_RATE;
 
 /// Quieter than this counts as silence.
-pub const DEFAULT_THRESHOLD_DBFS: f32 = -60.0;
+pub const DEFAULT_THRESHOLD_DBFS: f32 = -70.0;
 /// How long the track must stay silent before the alert fires.
 pub const DEFAULT_WINDOW_MS: u64 = 30_000;
 

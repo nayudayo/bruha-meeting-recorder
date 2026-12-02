@@ -25,8 +25,9 @@ pub mod linux;
 /// Every source delivers, and every track is written at, this rate.
 pub const SAMPLE_RATE: u32 = 48_000;
 
-/// Blocks a sink holds before it drops the oldest: about 2 s of the 20 ms blocks the sources make.
-pub const SINK_CAPACITY_BLOCKS: usize = 100;
+/// Blocks a sink holds before it drops the oldest. Sources make blocks of 10 ms (a cpal callback
+/// after the resampler) to 20 ms (PulseAudio), so 200 blocks hold at least 2 s.
+pub const SINK_CAPACITY_BLOCKS: usize = 200;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CaptureError {

@@ -42,6 +42,7 @@ struct Worker {
     stop: Arc<AtomicBool>,
     done: Receiver<()>,
     handle: JoinHandle<()>,
+    counters: Arc<crate::Counters>,
 }
 
 impl LinuxSystemSource {
@@ -119,6 +120,7 @@ impl AudioSource for LinuxSystemSource {
         let (ready_tx, ready_rx) = bounded::<Result<()>>(1);
         let (done_tx, done_rx) = bounded::<()>(1);
         let monitor = self.monitor.clone();
+        let counters = sink.counters().clone();
         let thread_stop = stop.clone();
         let handle = thread::Builder::new()
             .name("system-capture".into())
@@ -129,7 +131,7 @@ impl AudioSource for LinuxSystemSource {
             .map_err(|e| pulse_error("could not start the capture thread", e))?;
         match ready_rx.recv() {
             Ok(Ok(())) => {
-                self.worker = Some(Worker { stop, done: done_rx, handle });
+                self.worker = Some(Worker { stop, done: done_rx, handle, counters });
                 Ok(())
             }
             Ok(Err(e)) => {
@@ -155,7 +157,11 @@ impl AudioSource for LinuxSystemSource {
                 .map_err(|_| CaptureError::Device("the capture thread panicked".into()))
         } else {
             // The read is blocked on a suspended sink. The thread ends with the process; waiting
-            // for it here would hang the stop.
+            // for it here would hang the stop. Say so in the manifest warnings.
+            worker.counters.note(format!(
+                "system audio capture did not stop within {} s; its thread was left to end with the process",
+                STOP_WAIT.as_secs()
+            ));
             Ok(())
         }
     }
