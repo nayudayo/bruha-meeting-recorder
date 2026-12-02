@@ -383,7 +383,7 @@ Repo `bruhaOS` (new worktree, branch `feat/1175-recordings` from `main` — Depe
 ## Status
 
 **State:** in progress
-**Progress:** 5 of 20 tasks complete
+**Progress:** 6 of 20 tasks complete
 **Bob-reviewed:** yes (2026-12-01)
 **Last updated:** 2026-12-02
 
@@ -395,7 +395,7 @@ Repo `bruhaOS` (new worktree, branch `feat/1175-recordings` from `main` — Depe
 | 4 | Preview file for the tray UI and Recordings page | pending | — | — |
 | 5 | bruhaOS migration for recordings and recorder keys | done | 5ac1081 | 2026-12-02 |
 | 6 | bruhaOS recorder keys and device auth | done | 78a426a | 2026-12-02 |
-| 7 | bruhaOS upload API routes | pending | — | — |
+| 7 | bruhaOS upload API routes | done | bfa48d1 | 2026-12-02 |
 | 8 | Security Audit — bruhaOS device auth and upload routes | pending | — | — |
 | 9 | bruhaOS Recordings page, downloads, delete, Connect a computer | pending | — | — |
 | 10 | Security Audit — Recordings page actions and download route | pending | — | — |
