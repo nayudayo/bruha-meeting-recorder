@@ -634,12 +634,48 @@ struct UploadTarget {
     signed_url: String,
 }
 
+/// Why reading an answer body failed, with no URL in it. The `io::Error` from reqwest's `Read`
+/// can carry the request URL, and a signed upload URL holds a token that must never reach a log,
+/// the tray or a queue outcome. A reqwest error is stripped of its URL; any other error text goes
+/// through [`without_urls`].
+fn body_read_failure(e: io::Error) -> String {
+    let kind = e.kind();
+    let text = match e.into_inner() {
+        Some(inner) => match inner.downcast::<reqwest::Error>() {
+            Ok(failure) => failure.without_url().to_string(),
+            Err(other) => other.to_string(),
+        },
+        None => kind.to_string(),
+    };
+    without_urls(&text)
+}
+
+/// `text` with every `http://` or `https://` address cut out, up to the next space, quote or
+/// bracket. A backstop for error texts whose source this code does not control.
+fn without_urls(text: &str) -> String {
+    const SCHEMES: [&str; 2] = ["https://", "http://"];
+    const ENDS: [char; 6] = [' ', '"', '\'', ')', '>', '\n'];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = SCHEMES.iter().filter_map(|s| rest.find(s)).min() {
+        out.push_str(&rest[..at]);
+        out.push_str("<address removed>");
+        let after = &rest[at..];
+        rest = match after.find(|c| ENDS.contains(&c)) {
+            Some(end) => &after[end..],
+            None => "",
+        };
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The server's answer text, or why the call ended the pass.
 fn exchange(op: Op, request: RequestBuilder) -> std::result::Result<String, Stop> {
     let limit = if op == Op::Create { CREATE_READ_LIMIT } else { BODY_READ_LIMIT };
     // The error text drops the URL: a signed upload URL carries a token.
     let lost = |e: reqwest::Error| Stop::Retry {
-        reason: format!("{ERR_NO_CONNECTION}: {}", e.without_url()),
+        reason: format!("{ERR_NO_CONNECTION}: {}", without_urls(&e.without_url().to_string())),
         retry_after: None,
     };
     let response = request.send().map_err(lost)?;
@@ -655,7 +691,7 @@ fn exchange(op: Op, request: RequestBuilder) -> std::result::Result<String, Stop
         .take(limit)
         .read_to_end(&mut raw)
         .map_err(|e| Stop::Retry {
-            reason: format!("{ERR_NO_CONNECTION}: answer cut off ({e})"),
+            reason: format!("{ERR_NO_CONNECTION}: answer cut off ({})", body_read_failure(e)),
             retry_after: None,
         })?;
     let body = String::from_utf8_lossy(&raw).into_owned();
@@ -1027,6 +1063,67 @@ mod tests {
         fn next_u64(&mut self) -> u64 {
             self.0
         }
+    }
+
+    /// Serves one canned reply on a local port and returns the port. The reply promises 1000 body
+    /// bytes and sends 7, so a body read ends in an error.
+    fn serve_cut_off_answer() -> u16 {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut seen = Vec::new();
+            let mut chunk = [0u8; 512];
+            while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = conn.read(&mut chunk).unwrap();
+                assert!(n > 0, "the client closed before sending a full request");
+                seen.extend_from_slice(&chunk[..n]);
+            }
+            conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\npartial").unwrap();
+        });
+        port
+    }
+
+    #[test]
+    fn a_cut_off_answer_never_puts_the_signed_url_in_the_reason() {
+        let port = serve_cut_off_answer();
+        let client = http_client(Timeouts::default());
+        let url = format!("http://127.0.0.1:{port}/put?token=SECRETTOKEN&sig=abc");
+        let request = client.get(url);
+        let Err(Stop::Retry { reason, .. }) = exchange(Op::Put, request) else {
+            panic!("a cut-off body must end the pass with a retry");
+        };
+        assert!(reason.starts_with(ERR_NO_CONNECTION), "{reason}");
+        assert!(reason.contains("answer cut off"), "{reason}");
+        for leaked in ["token=", "SECRETTOKEN", "sig=", "127.0.0.1"] {
+            assert!(!reason.contains(leaked), "reason leaks `{leaked}`: {reason}");
+        }
+    }
+
+    #[test]
+    fn a_body_read_error_that_names_a_url_is_scrubbed() {
+        let e = io::Error::other("error decoding response body for url (https://s3.example/b/k?token=abc&x=1)");
+        let text = body_read_failure(e);
+        assert!(!text.contains("token="), "{text}");
+        assert!(!text.contains("s3.example"), "{text}");
+        assert!(text.starts_with("error decoding response body"), "{text}");
+    }
+
+    #[test]
+    fn a_body_read_error_with_no_source_text_names_its_kind() {
+        let text = body_read_failure(io::ErrorKind::UnexpectedEof.into());
+        assert!(text.contains("end of file"), "{text}");
+    }
+
+    #[test]
+    fn without_urls_cuts_each_address_and_keeps_the_rest() {
+        assert_eq!(without_urls("plain text"), "plain text");
+        assert_eq!(
+            without_urls("a http://h/p?token=1 b https://h2/q\"c"),
+            "a <address removed> b <address removed>\"c"
+        );
+        assert_eq!(without_urls("trailing https://h/p?token=1"), "trailing <address removed>");
     }
 
     fn temp_dir() -> PathBuf {

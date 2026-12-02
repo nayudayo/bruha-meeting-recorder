@@ -140,9 +140,20 @@ fn override_value() -> Option<String> {
     }
 }
 
-/// Host side: opens a connection to the running app.
+/// The access list of the app's Windows pipe: full access for the user with this SID and for
+/// SYSTEM, nothing for anyone else. `P` blocks inherited entries. Pure text, so it is tested on
+/// every platform.
+pub fn pipe_sddl(user_sid: &str) -> String {
+    format!("D:P(A;;GA;;;{user_sid})(A;;GA;;;SY)")
+}
+
+/// Host side: opens a connection to the running app. On Windows it also checks that the pipe's
+/// server runs as this user, before the caller sends anything (see `win_pipe`).
 pub fn connect() -> io::Result<Stream> {
-    Stream::connect(endpoint()?)
+    let stream = Stream::connect(endpoint()?)?;
+    #[cfg(windows)]
+    crate::win_pipe::verify_server_is_same_user(&stream)?;
+    Ok(stream)
 }
 
 /// App side: binds the socket. Unix: the socket file is 0600 inside a 0700 directory, and a stale
@@ -177,7 +188,32 @@ pub fn listen_custom(custom: &str) -> io::Result<Listener> {
     #[cfg(windows)]
     {
         use interprocess::local_socket::ListenerOptions;
-        ListenerOptions::new().name(name_from(custom)?).create_sync()
+        use interprocess::os::windows::local_socket::ListenerOptionsExt;
+        use interprocess::os::windows::security_descriptor::SecurityDescriptor;
+        use widestring::U16CString;
+        let sddl = U16CString::from_str(crate::win_pipe::current_user_sddl()?)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let descriptor = SecurityDescriptor::deserialize(&sddl)?;
+        ListenerOptions::new()
+            .name(name_from(custom)?)
+            .security_descriptor(descriptor)
+            .create_sync()
+    }
+}
+
+#[cfg(test)]
+mod sddl_tests {
+    use super::pipe_sddl;
+
+    #[test]
+    fn the_pipe_acl_names_one_user_and_system_and_blocks_inheritance() {
+        let sddl = pipe_sddl("S-1-5-21-111-222-333-1001");
+        assert_eq!(sddl, "D:P(A;;GA;;;S-1-5-21-111-222-333-1001)(A;;GA;;;SY)");
+        assert_eq!(sddl.matches("(A;").count(), 2, "exactly two access entries");
+        assert!(sddl.starts_with("D:P"), "protected, so nothing is inherited");
+        for open_to_all in [";;WD)", ";;AU)", ";;BU)", ";;IU)"] {
+            assert!(!sddl.contains(open_to_all), "{sddl}");
+        }
     }
 }
 

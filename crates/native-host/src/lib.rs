@@ -5,3 +5,5 @@ pub mod codec;
 pub mod host;
 pub mod install;
 pub mod socket;
+#[cfg(windows)]
+mod win_pipe;

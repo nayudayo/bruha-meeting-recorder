@@ -15,7 +15,7 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use native_host::install::{EXTENSION_ID, ensure_host_manifest, host_path_beside};
+use native_host::install::{EXTENSION_ID, ensure_host_manifest, host_path_beside, prepare_host};
 use recorder_core::state::Event;
 use recorder_core::upload::UploadQueue;
 use serde::Serialize;
@@ -374,7 +374,7 @@ fn start_bridge(shared: &SharedState) {
 /// Points Chrome at the host binary that ships beside this executable. Runs on every launch, so
 /// the manifest follows the app if it moves.
 fn install_host_manifest(log: &Logger) {
-    let host = match std::env::current_exe() {
+    let bundled = match std::env::current_exe() {
         Ok(exe) => host_path_beside(&exe),
         Err(e) => {
             log.warn(&format!("native host manifest not installed: {e}"));
@@ -382,14 +382,24 @@ fn install_host_manifest(log: &Logger) {
         }
     };
     // An empty file is the build-time stand-in for a debug build that never ran build-host.mjs.
-    let built = std::fs::metadata(&host).is_ok_and(|m| m.len() > 0);
+    let built = std::fs::metadata(&bundled).is_ok_and(|m| m.len() > 0);
     if !built {
         log.warn(&format!(
             "native host missing or empty at {}; Chrome cannot reach the app",
-            host.display()
+            bundled.display()
         ));
         return;
     }
+    // An AppImage runs from a temporary mount that is gone once the app quits, and Chrome starts
+    // the registered path with the app down: register a stable per-user copy instead.
+    let appimage = std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty());
+    let host = match prepare_host(&bundled, appimage) {
+        Ok(host) => host,
+        Err(e) => {
+            log.warn(&format!("native host manifest not installed: {e}"));
+            return;
+        }
+    };
     match ensure_host_manifest(EXTENSION_ID, &host) {
         Ok(manifest) => log.info(&format!("native host manifest at {}", manifest.display())),
         Err(e) => log.warn(&format!("native host manifest not installed: {e}")),

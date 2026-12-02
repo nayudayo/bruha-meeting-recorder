@@ -33,12 +33,27 @@ impl Link {
         writer.write_all(payload)?;
         writer.write_all(b"\n")?;
         writer.flush()?;
-        let mut reply = String::new();
-        if self.stream.read_line(&mut reply)? == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        Ok(reply.trim_end().to_string())
+        read_reply_line(&mut self.stream, MAX_REPLY)
     }
+}
+
+/// The app's reply is a few dozen bytes. A peer that never ends its line must not make the host
+/// buffer without limit.
+pub const MAX_REPLY: u64 = 1024 * 1024;
+
+/// Reads one reply line of at most `limit` bytes (the line break counts). A longer line, a line
+/// cut off by the end of the stream, or a closed stream is an error: the connection is dead.
+pub fn read_reply_line<R: BufRead>(reader: &mut R, limit: u64) -> io::Result<String> {
+    let mut reply = String::new();
+    let read = reader.take(limit).read_line(&mut reply)?;
+    if read == 0 {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    if !reply.ends_with('\n') {
+        let why = if read as u64 >= limit { "reply is over the size limit" } else { "reply ended without a line break" };
+        return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+    }
+    Ok(reply.trim_end().to_string())
 }
 
 /// A message goes on the socket as one line, so it must be non-empty UTF-8 with no line break.
@@ -94,5 +109,37 @@ mod tests {
         assert!(!is_sendable(b"{\"v\":1}\n{\"v\":1}"));
         assert!(!is_sendable(b"{\"v\":1}\r"));
         assert!(!is_sendable(&[0xff, 0xfe]));
+    }
+
+    #[test]
+    fn a_reply_line_is_read_without_its_line_break() {
+        let mut input = io::Cursor::new(b"{\"ok\":true}\r\nnext".to_vec());
+        assert_eq!(read_reply_line(&mut input, 64).unwrap(), r#"{"ok":true}"#);
+        assert_eq!(input.position(), 13, "the bytes after the line are left unread");
+    }
+
+    #[test]
+    fn a_reply_over_the_limit_is_refused_and_not_buffered() {
+        let endless = io::repeat(b'a');
+        let mut reader = BufReader::new(endless);
+        let err = read_reply_line(&mut reader, 1024).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("size limit"), "{err}");
+    }
+
+    #[test]
+    fn a_reply_exactly_at_the_limit_with_its_line_break_is_accepted() {
+        let mut line = vec![b'a'; 15];
+        line.push(b'\n');
+        let mut input = io::Cursor::new(line);
+        assert_eq!(read_reply_line(&mut input, 16).unwrap().len(), 15);
+    }
+
+    #[test]
+    fn a_closed_stream_or_a_line_cut_short_is_an_error() {
+        let mut empty = io::Cursor::new(Vec::new());
+        assert_eq!(read_reply_line(&mut empty, 64).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        let mut cut = io::Cursor::new(b"{\"ok\"".to_vec());
+        assert_eq!(read_reply_line(&mut cut, 64).unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 }

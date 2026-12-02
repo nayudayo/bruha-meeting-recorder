@@ -10,7 +10,7 @@
 use std::collections::HashSet;
 use std::io::{self, BufRead, Read, Write};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -277,11 +277,36 @@ fn serve_connection(conn: u64, stream: Stream, handler: &Handler) {
     handler(ConnEvent::Closed(conn));
 }
 
-/// Accepts host connections forever on its own thread, one more thread per connection. The
-/// connections are numbered from 1.
+/// Open host connections allowed at once. Chrome starts one host process per extension port, so a
+/// handful is normal; the cap only stops a client that opens connections and never closes them
+/// from pinning one thread each. A connection is not timed out when idle: the host holds it open
+/// for as long as Chrome runs, and that is the liveness signal.
+pub const MAX_CONNECTIONS: usize = 16;
+
+/// One of the [`MAX_CONNECTIONS`] places; the place frees when this drops.
+struct ConnSlot(Arc<AtomicUsize>);
+
+impl ConnSlot {
+    fn take(open: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        let slot = Self(Arc::clone(open));
+        // Only the accept thread takes slots; a failed take hands its count back when `slot` drops.
+        if open.fetch_add(1, Ordering::SeqCst) < max { Some(slot) } else { None }
+    }
+}
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Accepts host connections forever on its own thread, one more thread per connection, at most
+/// [`MAX_CONNECTIONS`] at a time (a further one is closed at once). The connections are numbered
+/// from 1.
 pub fn serve(listener: Listener, handler: Handler) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let next = AtomicU64::new(1);
+        let open = Arc::new(AtomicUsize::new(0));
         loop {
             let stream = match listener.accept() {
                 Ok(stream) => stream,
@@ -291,9 +316,17 @@ pub fn serve(listener: Listener, handler: Handler) -> thread::JoinHandle<()> {
                     continue;
                 }
             };
+            let Some(slot) = ConnSlot::take(&open, MAX_CONNECTIONS) else {
+                eprintln!("native host connection refused: {MAX_CONNECTIONS} are already open");
+                drop(stream);
+                continue;
+            };
             let conn = next.fetch_add(1, Ordering::SeqCst);
             let handler = handler.clone();
-            thread::spawn(move || serve_connection(conn, stream, &handler));
+            thread::spawn(move || {
+                let _slot = slot;
+                serve_connection(conn, stream, &handler);
+            });
         }
     })
 }
@@ -302,6 +335,18 @@ pub fn serve(listener: Listener, handler: Handler) -> thread::JoinHandle<()> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn connections_past_the_cap_get_no_slot_and_a_freed_slot_is_reused() {
+        let open = Arc::new(AtomicUsize::new(0));
+        let held: Vec<ConnSlot> =
+            (0..3).map(|_| ConnSlot::take(&open, 3).expect("under the cap")).collect();
+        assert!(ConnSlot::take(&open, 3).is_none(), "the fourth is refused");
+        assert_eq!(open.load(Ordering::SeqCst), 3, "a refusal takes nothing");
+        drop(held);
+        assert_eq!(open.load(Ordering::SeqCst), 0);
+        assert!(ConnSlot::take(&open, 3).is_some());
+    }
 
     #[derive(Default)]
     struct FakeEngine {

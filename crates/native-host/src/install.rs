@@ -23,6 +23,8 @@ pub enum InstallError {
     NotAbsolute(PathBuf),
     #[error("no home or local data directory for this user")]
     NoHome,
+    #[error("host path {path} is not safe to register: {reason}")]
+    UnsafeHostPath { path: PathBuf, reason: String },
     #[error("i/o error on {path}: {source}")]
     Io {
         path: PathBuf,
@@ -60,6 +62,105 @@ pub fn host_path_beside_for(exe: &Path, windows: bool) -> PathBuf {
     let dir = exe.parent().unwrap_or_else(|| Path::new("."));
     let file = if windows { format!("{HOST_BINARY}.exe") } else { HOST_BINARY.to_string() };
     dir.join(file)
+}
+
+/// Where an AppImage's host copy lives: `<data_local>/com.bruha.recorder/bin/bruha-recorder-host`.
+/// The AppImage itself runs from a temporary mount that disappears when the app quits, so Chrome
+/// cannot be pointed there.
+pub fn stable_host_path(data_local: &Path) -> PathBuf {
+    data_local.join("com.bruha.recorder").join("bin").join(HOST_BINARY)
+}
+
+/// The path to register for the host: the stable copy when the app runs as an
+/// AppImage (under `data_local`), otherwise the file `bundled` beside the executable.
+pub fn registration_path(bundled: &Path, appimage: bool, data_local: &Path) -> PathBuf {
+    if appimage { stable_host_path(data_local) } else { bundled.to_path_buf() }
+}
+
+/// Why `host` must not be registered, or `None` when it is fine. Chrome runs the registered path
+/// whenever the extension connects, with the app running or not, so the path must stay under the user's
+/// control: its folder cannot be one any other user can write to, and it cannot sit under a
+/// temporary directory (`temp_dirs`) where another user could create the folder first.
+pub fn host_path_problem(host: &Path, temp_dirs: &[PathBuf]) -> Option<String> {
+    let Some(parent) = host.parent() else {
+        return Some("it has no folder".into());
+    };
+    let folder = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    for temp in temp_dirs {
+        let temp = std::fs::canonicalize(temp).unwrap_or_else(|_| temp.clone());
+        if folder.starts_with(&temp) {
+            return Some(format!("its folder is under the temporary directory {}", temp.display()));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        match std::fs::metadata(&folder) {
+            Ok(meta) if meta.permissions().mode() & 0o002 != 0 => {
+                return Some(format!("its folder {} is writable by every user", folder.display()));
+            }
+            Ok(_) => {}
+            Err(e) => return Some(format!("its folder {} cannot be read: {e}", folder.display())),
+        }
+    }
+    None
+}
+
+/// The directories whose children count as temporary: the OS temp dir (`TMPDIR`) and the fixed
+/// Unix ones.
+pub fn temp_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![std::env::temp_dir()];
+    if cfg!(unix) {
+        dirs.push(PathBuf::from("/tmp"));
+        dirs.push(PathBuf::from("/var/tmp"));
+    }
+    dirs
+}
+
+/// Copies the bundled host to `dest` (mode 0700 inside a 0700 folder on Unix) and replaces any
+/// older copy in one step, so Chrome never sees half a file.
+pub fn install_host_copy(bundled: &Path, dest: &Path) -> Result<(), InstallError> {
+    let dir = dest.parent().unwrap_or_else(|| Path::new("."));
+    create_private_dir(dir)?;
+    let staging = dest.with_extension("new");
+    std::fs::copy(bundled, &staging).map_err(|e| InstallError::io(&staging, e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| InstallError::io(&staging, e))?;
+    }
+    std::fs::rename(&staging, dest).map_err(|e| InstallError::io(dest, e))
+}
+
+fn create_private_dir(dir: &Path) -> Result<(), InstallError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| InstallError::io(dir, e))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| InstallError::io(dir, e))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir).map_err(|e| InstallError::io(dir, e))
+    }
+}
+
+/// The host path to register for this run. Under an AppImage (`APPIMAGE` set) the bundled host
+/// sits in a temporary mount, so it is copied to the stable per-user path first; otherwise the
+/// bundled file is used where it is. `ensure_host_manifest` still refuses an unsafe result.
+pub fn prepare_host(bundled: &Path, appimage: bool) -> Result<PathBuf, InstallError> {
+    let data_local = dirs::data_local_dir().ok_or(InstallError::NoHome)?;
+    let path = registration_path(bundled, appimage, &data_local);
+    if appimage {
+        install_host_copy(bundled, &path)?;
+    }
+    Ok(path)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +222,9 @@ fn manifest_file_path() -> Result<PathBuf, InstallError> {
 pub fn ensure_host_manifest(extension_id: &str, host_path: &Path) -> Result<PathBuf, InstallError> {
     if !host_path.is_absolute() {
         return Err(InstallError::NotAbsolute(host_path.to_path_buf()));
+    }
+    if let Some(reason) = host_path_problem(host_path, &temp_dirs()) {
+        return Err(InstallError::UnsafeHostPath { path: host_path.to_path_buf(), reason });
     }
     let target = manifest_file_path()?;
     write_manifest(&target, extension_id, host_path)?;
@@ -233,6 +337,87 @@ mod tests {
             host_path_beside_for(Path::new("C:/Program Files/Bruha Recorder/bruha-recorder.exe"), true),
             Path::new("C:/Program Files/Bruha Recorder/bruha-recorder-host.exe")
         );
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("bruha-host-test-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn an_appimage_registers_the_stable_copy_not_the_temporary_mount() {
+        let mounted = Path::new("/tmp/.mount_BruhaXYZ/usr/bin/bruha-recorder-host");
+        let data = Path::new("/home/ana/.local/share");
+        assert_eq!(
+            registration_path(mounted, true, data),
+            Path::new("/home/ana/.local/share/com.bruha.recorder/bin/bruha-recorder-host")
+        );
+        assert_eq!(registration_path(mounted, false, data), mounted, "a normal install stays beside the exe");
+    }
+
+    #[test]
+    fn a_host_under_a_temporary_directory_is_refused() {
+        let dir = scratch("under-temp");
+        let mount = dir.join(".mount_BruhaXYZ").join("usr").join("bin");
+        std::fs::create_dir_all(&mount).unwrap();
+        let reason = host_path_problem(&mount.join(HOST_BINARY), &[std::env::temp_dir()])
+            .expect("refused");
+        assert!(reason.contains("temporary"), "{reason}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn chmod(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_host_in_an_ordinary_private_folder_is_accepted() {
+        let dir = scratch("ok");
+        chmod(&dir, 0o755);
+        let host = dir.join(HOST_BINARY);
+        let elsewhere = vec![PathBuf::from("/definitely/not/here")];
+        assert_eq!(host_path_problem(&host, &elsewhere), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_host_in_a_world_writable_folder_is_refused() {
+        let dir = scratch("open");
+        chmod(&dir, 0o777);
+        let reason = host_path_problem(&dir.join(HOST_BINARY), &[]).expect("refused");
+        assert!(reason.contains("writable by every user"), "{reason}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ensure_host_manifest_refuses_an_unsafe_host_before_writing_anything() {
+        let host = std::env::temp_dir().join(HOST_BINARY);
+        let err = ensure_host_manifest(EXTENSION_ID, &host).unwrap_err();
+        assert!(matches!(err, InstallError::UnsafeHostPath { .. }), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_stable_copy_is_private_and_replaces_an_older_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch("copy");
+        let bundled = root.join("bundled-host");
+        std::fs::write(&bundled, b"new build").unwrap();
+        let dest = stable_host_path(&root);
+        install_host_copy(&bundled, &dest).unwrap();
+        std::fs::write(&bundled, b"newer build").unwrap();
+        install_host_copy(&bundled, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"newer build");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dest), 0o700);
+        assert_eq!(mode(dest.parent().unwrap()), 0o700);
+        assert!(!dest.with_extension("new").exists(), "no staging file is left behind");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
