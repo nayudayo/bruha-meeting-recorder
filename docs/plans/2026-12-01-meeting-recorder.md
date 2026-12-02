@@ -510,7 +510,7 @@ Context: Meet's live captions carry both the speaker name and Meet's own speech-
 
 **Surface:** (1) OS tray/menu-bar menu (native, text), (2) OS notifications, (3) settings + first-run consent window (Tauri webview), (4) files in a Desktop folder, (5) the Chrome extension badge, (6) bruhaOS `/recordings` page.
 
-**Preview canvas:** to be published from Task 4's file (`tmp/preview/recorder-preview.html`) by the main session/hub before Tasks 9 and 13 start.
+**Preview canvas:** reference file `tmp/preview/recorder-preview.html` (Task 4; 47 screenshots in `tmp/preview/shots/`), published by the hub. **Approved 2026-12-02** by Nayu via the hub: "Go on leans". Build-to decisions from that approval: (1) the Recordings page drops the small caps eyebrow label ("LIBRARY") above its title — on that page only; the shared page-header component is not changed; (2) waiting and error tray menus show the reason line, its one action, then the normal items (Start recording, Open recordings folder, Settings…, Quit), leaving out whichever is already the action; (3) Meet auto-start is an Off | On button pair, not a slider; (4) on Windows, the "Can't save to the Desktop" and "Meeting audio is silent" texts point to "Windows Settings › Privacy" (macOS keeps "System Settings"). Copy the preview's added wording (Connect dialog "Recorder key for <computer name>", "Your keys", "Done"; More ▾ items "Names (JSONL)", "recording.json"; key detail line "created <date> · last used <date>"; notification title "Bruha Recorder") as shown in the preview.
 
 **Rendered mock — tray menu per state** (first line is a disabled title item):
 - Idle:
