@@ -383,7 +383,7 @@ Repo `bruhaOS` (new worktree, branch `feat/1175-recordings` from `main` — Depe
 ## Status
 
 **State:** in progress
-**Progress:** 13 of 20 tasks built (Tasks 12 and 13 awaiting the Mac/Windows live check in Task 20)
+**Progress:** 14 of 20 tasks built (Tasks 12, 13 and 14 awaiting the Mac/Windows live check in Task 20)
 **Bob-reviewed:** yes (2026-12-01)
 **Last updated:** 2026-12-02
 
@@ -402,7 +402,7 @@ Repo `bruhaOS` (new worktree, branch `feat/1175-recordings` from `main` — Depe
 | 11 | Mic capture, Linux system capture, aligner | done | caa96b6 | 2026-12-02 |
 | 12 | macOS and Windows system capture | pending-operator-verification | 58d48c9 | 2026-12-02 |
 | 13 | Tauri tray app, consent, settings, recovery | pending-operator-verification (native tray + macOS/Windows keystore unobserved on PC3; Task 20) | 1993c9b | 2026-12-02 |
-| 14 | Native Messaging host, local socket bridge, liveness, bundling | pending | — | — |
+| 14 | Native Messaging host, local socket bridge, liveness, bundling | pending-operator-verification (Chrome-confirmed extension ID and macOS/Windows socket paths unobserved; Task 20) | 4d6351e | 2026-12-02 |
 | 15 | Chrome extension: call detection, title, caption speakers | pending | — | — |
 | 16 | Desktop upload worker | pending | — | — |
 | 17 | Security Audit — native host, key storage, uploader | pending | — | — |
