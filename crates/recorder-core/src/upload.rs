@@ -442,6 +442,31 @@ impl UploadQueue {
         self.retry_where(|last_error| last_error == reason)
     }
 
+    /// For app launch: a recording that ran out of retries (8 attempts, or the 6 hour deadline)
+    /// is queued again with a fresh attempt count and deadline. Failures the user must act on (a
+    /// rejected key, the daily limit, a missing file, a refused recording) stay as they are.
+    /// Returns how many were queued.
+    pub fn requeue_exhausted(&mut self) -> usize {
+        let mut n = 0;
+        for item in &mut self.items {
+            let exhausted = match &item.state {
+                ItemState::Failed { attempts, last_error, next_at: None } => {
+                    last_error == MSG_DEADLINE
+                        || (*attempts >= MAX_ATTEMPTS
+                            && ![ERR_KEY_REJECTED, ERR_DAILY_LIMIT, ERR_FILE_MISSING]
+                                .contains(&last_error.as_str()))
+                }
+                _ => false,
+            };
+            if exhausted {
+                item.state = ItemState::Queued;
+                item.started_at = None;
+                n += 1;
+            }
+        }
+        n
+    }
+
     fn retry_where(&mut self, pick: impl Fn(&str) -> bool) -> usize {
         let mut n = 0;
         for item in &mut self.items {
@@ -578,6 +603,9 @@ pub enum RunOutcome {
     Uploaded(Uuid),
     Failed(Uuid, String),
     Dropped(Uuid, String),
+    /// The recording's state changed (the server may well have accepted it) but the queue file
+    /// could not be written. A local problem, not an upload failure.
+    QueueNotSaved(Uuid, String),
 }
 
 /// Why one `create → PUT → confirm → complete` pass ended early.
@@ -822,13 +850,14 @@ fn run_cycle(
     Ok(())
 }
 
-/// Saves the queue after a final state. A queue that cannot be saved is reported as a failure:
-/// the upload may be repeated after a restart, which the server's `create` tolerates.
+/// Saves the queue after a final state. A queue that cannot be saved is reported as its own
+/// outcome, whatever the upload did: the upload may be repeated after a restart, which the
+/// server's `create` tolerates.
 fn settle(queue: &mut UploadQueue, id: Uuid, state: ItemState, outcome: RunOutcome) -> RunOutcome {
     queue.mark(id, state);
     match queue.save() {
         Ok(()) => outcome,
-        Err(e) => RunOutcome::Failed(id, format!("upload queue could not be saved: {e}")),
+        Err(e) => RunOutcome::QueueNotSaved(id, e.to_string()),
     }
 }
 
@@ -843,6 +872,12 @@ fn fail(
     let message = detail.unwrap_or_else(|| last_error.to_string());
     let state = ItemState::Failed { attempts, last_error: last_error.to_string(), next_at };
     settle(queue, id, state, RunOutcome::Failed(id, message))
+}
+
+/// The attempt count a permanent failure is stored with: one more than before, but never the
+/// cap, which is how a launch tells "ran out of retries" from "the user must act".
+fn permanent_attempts(attempts: u32) -> u32 {
+    (attempts + 1).min(MAX_ATTEMPTS - 1)
 }
 
 fn upload_one(
@@ -916,8 +951,12 @@ fn upload_one(
                     .filter(|at| *at <= deadline);
                 return fail(queue, id, attempts, &reason, next_at, None);
             }
-            Err(Stop::Failed(reason)) => return fail(queue, id, attempts + 1, &reason, None, None),
-            Err(Stop::Reauth) => return fail(queue, id, attempts + 1, ERR_KEY_REJECTED, None, None),
+            Err(Stop::Failed(reason)) => {
+                return fail(queue, id, permanent_attempts(attempts), &reason, None, None);
+            }
+            Err(Stop::Reauth) => {
+                return fail(queue, id, permanent_attempts(attempts), ERR_KEY_REJECTED, None, None);
+            }
             Err(Stop::Gone(reason)) => {
                 let state = ItemState::Dropped { reason: reason.clone() };
                 return settle(queue, id, state, RunOutcome::Dropped(id, reason));
@@ -1237,6 +1276,60 @@ mod tests {
         assert_eq!(queue.items()[1].state, ItemState::Queued);
         assert_eq!(queue.retry_failed(), 0);
         assert!(matches!(queue.items()[2].state, ItemState::Dropped { .. }));
+    }
+
+    #[test]
+    fn upload_a_queue_that_cannot_be_saved_is_its_own_outcome_not_an_upload_failure() {
+        let dir = temp_dir();
+        let blocker = dir.join("not-a-folder");
+        fs::write(&blocker, b"x").unwrap();
+        let mut queue = UploadQueue::new(blocker.join("queue.json"));
+        queue.enqueue(PathBuf::from("/x/a - recording.json"));
+        let id = queue.items()[0].id;
+        let out = settle(&mut queue, id, ItemState::Done, RunOutcome::Uploaded(id));
+        assert!(matches!(out, RunOutcome::QueueNotSaved(got, ref why) if got == id && !why.is_empty()), "{out:?}");
+        assert_eq!(queue.items()[0].state, ItemState::Done);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn upload_launch_queues_retry_exhausted_failures_again_and_leaves_permanent_ones() {
+        let dir = temp_dir();
+        let path = dir.join("queue.json");
+        let now = SystemTime::now();
+        let mut queue = UploadQueue::new(path.clone());
+        for name in ["network", "deadline", "key", "limit", "missing", "refused", "waiting"] {
+            queue.enqueue(PathBuf::from(format!("/x/{name} - recording.json")));
+        }
+        let ids: Vec<_> = queue.items().iter().map(|i| i.id).collect();
+        let failed = |attempts: u32, reason: &str, next_at: Option<SystemTime>| ItemState::Failed {
+            attempts,
+            last_error: reason.into(),
+            next_at,
+        };
+        queue.mark(ids[0], failed(MAX_ATTEMPTS, ERR_NO_CONNECTION, None));
+        queue.mark(ids[1], failed(3, MSG_DEADLINE, None));
+        queue.mark(ids[2], failed(1, ERR_KEY_REJECTED, None));
+        queue.mark(ids[3], failed(1, ERR_DAILY_LIMIT, None));
+        queue.mark(ids[4], failed(0, ERR_FILE_MISSING, None));
+        queue.mark(ids[5], failed(1, "bruhaOS refused the recording", None));
+        queue.mark(ids[6], failed(2, ERR_NO_CONNECTION, Some(now + Duration::from_secs(60))));
+        queue.set_started_at(ids[0], Some(now - Duration::from_secs(7 * 3600)));
+        queue.save().unwrap();
+
+        let mut launched = UploadQueue::load(&path).unwrap();
+        assert_eq!(launched.requeue_exhausted(), 2);
+        assert_eq!(launched.items()[0].state, ItemState::Queued);
+        assert_eq!(launched.items()[0].started_at, None, "a fresh 6 hour deadline");
+        assert_eq!(launched.items()[1].state, ItemState::Queued);
+        for i in 2..5 {
+            assert!(matches!(launched.items()[i].state, ItemState::Failed { next_at: None, .. }), "{i}");
+        }
+        assert!(matches!(launched.items()[5].state, ItemState::Failed { next_at: None, .. }));
+        assert!(matches!(launched.items()[6].state, ItemState::Failed { next_at: Some(_), .. }));
+        assert_eq!(launched.next_due(now).map(|i| i.id), Some(ids[0]));
+        assert_eq!(launched.requeue_exhausted(), 0);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

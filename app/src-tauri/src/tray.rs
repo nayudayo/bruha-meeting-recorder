@@ -184,6 +184,16 @@ fn upload_entries(upload: &UploadProgress) -> Vec<Entry> {
             "Add a recorder key in Settings",
             Some((MenuAction::OpenSettings, "Settings…")),
         ),
+        UploadPhase::KeyUnreadable => problem(
+            format!("⚠ Upload waiting — {t}"),
+            "Couldn't read the recorder key — open Settings",
+            Some((MenuAction::OpenSettings, "Settings…")),
+        ),
+        UploadPhase::QueueNotSaved => problem(
+            format!("⚠ Upload list not saved — {t}"),
+            "Couldn't write the upload list — check free disk space",
+            Some((MenuAction::OpenLogs, "Open logs folder")),
+        ),
         UploadPhase::Failed(why) => {
             let title = format!("⚠ Upload failed — {t}");
             match why {
@@ -546,6 +556,25 @@ mod tests {
         );
         let v = texts(&menu_entries(&with_upload(UploadPhase::WaitingForKey), Os::Mac));
         assert_eq!(v[1], "Add a recorder key in Settings");
+    }
+
+    #[test]
+    fn an_unreadable_key_and_an_unsaved_queue_each_have_their_own_line_and_a_warning_icon() {
+        let s = with_upload(UploadPhase::KeyUnreadable);
+        let v = texts(&menu_entries(&s, Os::Mac));
+        assert_eq!(v[0], "⚠ Upload waiting — Weekly sync");
+        assert_eq!(v[1], "Couldn't read the recorder key — open Settings");
+        assert_eq!(v[2], "Settings…");
+        assert_eq!(v.iter().filter(|t| t.as_str() == "Settings…").count(), 1, "{v:?}");
+        assert_eq!(icon_kind(&s), IconKind::Warning);
+
+        let s = with_upload(UploadPhase::QueueNotSaved);
+        let v = texts(&menu_entries(&s, Os::Mac));
+        assert_eq!(v[0], "⚠ Upload list not saved — Weekly sync");
+        assert!(v[1].contains("upload list"), "{}", v[1]);
+        assert_eq!(v[2], "Open logs folder");
+        assert!(!v.iter().any(|t| t.contains("Upload failed")), "{v:?}");
+        assert_eq!(icon_kind(&s), IconKind::Warning);
     }
 
     #[test]

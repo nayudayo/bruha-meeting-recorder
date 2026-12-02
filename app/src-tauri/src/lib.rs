@@ -410,7 +410,16 @@ fn spawn_refresh_loop(app: AppHandle, shared: SharedState, tray: TraySlot) {
 /// emptied in place) and the app starts with an empty queue; the recordings stay on the Desktop.
 fn load_upload_queue(path: &Path, log: &Logger) -> UploadQueue {
     match UploadQueue::load(path) {
-        Ok(queue) => queue,
+        Ok(mut queue) => {
+            let n = queue.requeue_exhausted();
+            if n > 0 {
+                log.info(&format!("launch: {n} recording(s) that ran out of retries queued again"));
+                if let Err(e) = queue.save() {
+                    log.error(&format!("upload queue not saved: {e}"));
+                }
+            }
+            queue
+        }
         Err(e) => {
             let mut aside = path.as_os_str().to_owned();
             aside.push(".unreadable");

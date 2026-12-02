@@ -210,6 +210,10 @@ pub enum UploadPhase {
     Uploading { file: u32, of: u32, done_bytes: u64, total_bytes: u64 },
     WaitingForAddress,
     WaitingForKey,
+    /// A key may be stored, but the system credential store could not be read.
+    KeyUnreadable,
+    /// The upload list could not be written to disk (not an upload failure).
+    QueueNotSaved,
     Failed(UploadFailure),
     /// Deleted on bruhaOS: the Desktop copy stays and is never uploaded again.
     Dropped,

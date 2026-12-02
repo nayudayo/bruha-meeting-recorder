@@ -99,7 +99,11 @@ pub struct Uploader {
     /// Recordings whose failure was already announced this run.
     announced: HashSet<Uuid>,
     key_cache: Option<(Option<String>, SystemTime)>,
+    /// The last key read failed (a locked or damaged credential store), as opposed to no key.
+    key_unreadable: bool,
     dropped: Option<(Uuid, SystemTime)>,
+    /// A recording's new state could not be written to the queue file; kept until a save works.
+    save_failed: Option<Uuid>,
 }
 
 impl Uploader {
@@ -114,7 +118,9 @@ impl Uploader {
             titles: HashMap::new(),
             announced: HashSet::new(),
             key_cache: None,
+            key_unreadable: false,
             dropped: None,
+            save_failed: None,
         }
     }
 
@@ -138,9 +144,13 @@ impl Uploader {
             }
         }
         let key = match env.key() {
-            Ok(key) => key,
+            Ok(key) => {
+                self.key_unreadable = false;
+                key
+            }
             Err(e) => {
                 env.log().error(&format!("recorder key could not be read: {e}"));
+                self.key_unreadable = true;
                 None
             }
         };
@@ -148,9 +158,18 @@ impl Uploader {
         key
     }
 
-    fn save(&self, log: &Logger) {
-        if let Err(e) = self.queue.save() {
-            log.error(&format!("upload queue not saved: {e}"));
+    /// "No key stored" and "the stored key could not be read" are different lines in the tray.
+    fn key_phase(&self, waiting: Option<UploadPhase>) -> Option<UploadPhase> {
+        match waiting {
+            Some(UploadPhase::WaitingForKey) if self.key_unreadable => Some(UploadPhase::KeyUnreadable),
+            other => other,
+        }
+    }
+
+    fn save(&mut self, log: &Logger) {
+        match self.queue.save() {
+            Ok(()) => self.save_failed = None,
+            Err(e) => log.error(&format!("upload queue not saved: {e}")),
         }
     }
 
@@ -176,6 +195,10 @@ impl Uploader {
     /// The line the tray shows: a failure first, then a reason an upload is waiting, then (for an
     /// hour) a note that a recording was deleted on bruhaOS.
     fn status(&mut self, waiting: Option<UploadPhase>, now: SystemTime) -> Option<UploadProgress> {
+        if let Some(id) = self.save_failed {
+            let title = self.titles.get(&id).cloned().unwrap_or_else(|| "Meeting".into());
+            return Some(UploadProgress { title, phase: UploadPhase::QueueNotSaved });
+        }
         let failed = self.queue.items().iter().rev().find_map(|i| match &i.state {
             ItemState::Failed { last_error, next_at, .. } => {
                 Some((i.clone(), failure_for(last_error, *next_at)))
@@ -203,6 +226,12 @@ impl Uploader {
     /// One look at the queue: uploads what is due (one recording after another), then tells the
     /// app how it went.
     pub fn tick(&mut self, env: &dyn UploadEnv, now: SystemTime) {
+        // A queue file that could not be written is tried again each tick, quietly: the failure
+        // was logged once when it happened.
+        if self.save_failed.is_some() && self.queue.save().is_ok() {
+            env.log().info("upload queue saved again");
+            self.save_failed = None;
+        }
         let snapshot = env.snapshot();
         if !snapshot.upload_enabled {
             env.show(None);
@@ -248,6 +277,7 @@ impl Uploader {
                 break;
             }
         }
+        let waiting = self.key_phase(waiting);
         env.show(self.status(waiting, now));
     }
 
@@ -264,7 +294,13 @@ impl Uploader {
             RunOutcome::Idle => {}
             RunOutcome::WaitingForServer => *waiting = Some(UploadPhase::WaitingForAddress),
             RunOutcome::WaitingForKey => *waiting = Some(UploadPhase::WaitingForKey),
+            RunOutcome::QueueNotSaved(id, why) => {
+                log.error(&format!("queue_not_saved recording={id} reason={why}"));
+                env.count("queue_save_failures", 1);
+                self.save_failed = Some(id);
+            }
             RunOutcome::Uploaded(id) => {
+                self.save_failed = None;
                 log.info(&format!("uploaded recording {id}"));
                 self.announced.remove(&id);
                 env.count("upload_attempts.uploaded", 1);
@@ -272,6 +308,7 @@ impl Uploader {
                 env.notify(Note::Uploaded);
             }
             RunOutcome::Failed(id, why) => {
+                self.save_failed = None;
                 env.count("upload_attempts.failed", 1);
                 let item = self.queue.items().iter().find(|i| i.id == id).cloned();
                 let (attempts, retry_at) = match item.as_ref().map(|i| &i.state) {
@@ -292,6 +329,7 @@ impl Uploader {
                 }
             }
             RunOutcome::Dropped(id, why) => {
+                self.save_failed = None;
                 log.info(&format!("recording {id} is not uploaded again: {why}"));
                 env.count("upload_attempts.dropped", 1);
                 self.dropped = Some((id, now + DROPPED_NOTICE));
@@ -496,13 +534,40 @@ mod tests {
     }
 
     #[test]
-    fn upload_a_keystore_error_is_logged_and_reads_as_no_key() {
+    fn upload_a_keystore_error_shows_its_own_tray_line_not_no_key() {
         let rec = saved("Weekly sync");
         let mut u = uploader_for(&rec);
         let env = FakeEnv::new(Some("https://os.example.com"), None);
         *env.key.lock().unwrap() = Err("keychain locked".into());
         u.tick(&env, SystemTime::now());
+        assert_eq!(env.last_shown().map(|s| s.phase), Some(UploadPhase::KeyUnreadable));
+        // Once the store can be read again (and holds nothing) the line is the plain "no key".
+        *env.key.lock().unwrap() = Ok(None);
+        u.wake(Wake::KeyChanged, &Logger::default());
+        u.tick(&env, SystemTime::now());
         assert_eq!(env.last_shown().map(|s| s.phase), Some(UploadPhase::WaitingForKey));
+    }
+
+    #[test]
+    fn upload_a_queue_that_cannot_be_saved_shows_a_save_line_and_is_not_an_upload_failure() {
+        let rec = saved("Weekly sync");
+        let blocker = rec.dir.join("not-a-folder");
+        std::fs::write(&blocker, b"x").unwrap();
+        let mut u = Uploader::new(UploadQueue::new(blocker.join("q.json")));
+        u.wake(Wake::Saved(rec.manifest.clone()), &Logger::default());
+        let env = FakeEnv::new(Some(closed_address().as_str()), Some(KEY));
+        u.tick(&env, SystemTime::now());
+        assert_eq!(env.last_shown().map(|s| s.phase), Some(UploadPhase::QueueNotSaved));
+        assert!(env.notes.lock().unwrap().is_empty(), "no upload-failed notification");
+        let counts = env.counts.lock().unwrap().clone();
+        assert_eq!(counts, vec!["queue_save_failures".to_string()]);
+
+        // The line stays while the file cannot be written and clears once it can.
+        u.tick(&env, SystemTime::now());
+        assert_eq!(env.last_shown().map(|s| s.phase), Some(UploadPhase::QueueNotSaved));
+        std::fs::remove_file(&blocker).unwrap();
+        u.tick(&env, SystemTime::now());
+        assert_ne!(env.last_shown().map(|s| s.phase), Some(UploadPhase::QueueNotSaved));
     }
 
     #[test]
