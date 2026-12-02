@@ -150,7 +150,7 @@ fn load_events(path: &Path) -> BoxResult<Vec<ExtensionMessage>> {
         let n = i + 1;
         let msg = messages::parse_line(line).map_err(|e| format!("{}:{n}: {e}", path.display()))?;
         let speaker_kind = matches!(msg.kind, MsgKind::SpeakerChanged | MsgKind::CaptionBlock);
-        if speaker_kind && msg.name.is_none() {
+        if speaker_kind && msg.name.as_deref().is_none_or(|n| n.trim().is_empty()) {
             return Err(format!("{}:{n}: speaker event without a name", path.display()).into());
         }
         if msg.kind == MsgKind::CaptionBlock && msg.duration_ms.is_none() {
@@ -175,6 +175,7 @@ fn bind_session(events: &[ExtensionMessage], t0: Instant) -> (Option<String>, Op
                     meets.title(&msg.meet_session, title, at);
                 }
             }
+            MsgKind::CallEnded => meets.ended(&msg.meet_session),
             _ => {}
         }
     }
@@ -183,7 +184,7 @@ fn bind_session(events: &[ExtensionMessage], t0: Instant) -> (Option<String>, Op
 
 /// Replays speaker events against the finished clock. An event is logged at the recorded time of
 /// its receipt and only when the state machine would accept it, so none lands inside a pause.
-/// Returns the files and how many events were refused.
+/// Events received after `end` are refused too. Returns the files and how many events were refused.
 fn log_speaker_events(
     dir: &Path,
     base: &str,
@@ -191,6 +192,7 @@ fn log_speaker_events(
     bound: Option<&str>,
     clock: &RecordingClock,
     t0: Instant,
+    end: Instant,
 ) -> BoxResult<(Option<SpeakerFiles>, usize)> {
     let session = Session {
         client_recording_id: Uuid::nil(),
@@ -210,7 +212,7 @@ fn log_speaker_events(
         } else {
             State::Recording { session: session.clone() }
         };
-        if !accept_speaker_event(&state, &msg.meet_session) {
+        if when > end || !accept_speaker_event(&state, &msg.meet_session) {
             refused += 1;
             continue;
         }
@@ -325,20 +327,30 @@ fn record(args: &RecordArgs) -> BoxResult<PathBuf> {
     manifest::write_atomic(&manifest_path, &manifest)?;
 
     let mut clock = RecordingClock::start(t0);
+    let end = t0 + Duration::from_secs(u64::from(args.synthetic_secs));
+    let mark_interrupted = |manifest: &mut RecordingManifest| {
+        manifest.status = ManifestStatus::Interrupted;
+        manifest.ended_at = Some(rfc3339(Local::now().fixed_offset()));
+        if let Err(write_err) = manifest::write_atomic(&manifest_path, manifest) {
+            eprintln!("warning: could not mark the recording interrupted: {write_err}");
+        }
+    };
     let captured = match capture(args, &dir, &base, &mut clock, t0) {
         Ok(c) => c,
         Err(e) => {
-            manifest.status = ManifestStatus::Interrupted;
-            manifest.ended_at = Some(rfc3339(Local::now().fixed_offset()));
-            if let Err(write_err) = manifest::write_atomic(&manifest_path, &manifest) {
-                eprintln!("warning: could not mark the recording interrupted: {write_err}");
-            }
+            mark_interrupted(&mut manifest);
             return Err(e);
         }
     };
 
     let (speaker_files, refused) =
-        log_speaker_events(&dir, &base, &events, bound.as_deref(), &clock, t0)?;
+        match log_speaker_events(&dir, &base, &events, bound.as_deref(), &clock, t0, end) {
+            Ok(done) => done,
+            Err(e) => {
+                mark_interrupted(&mut manifest);
+                return Err(e);
+            }
+        };
     let dropped = events.iter().filter(|m| m.text_dropped).count();
     if dropped > 0 {
         manifest
@@ -499,8 +511,9 @@ mod tests {
             msg("caption_block", "abc", 5_000, r#","name":"Ana","duration_ms":500"#),
         ];
         let dir = temp_dir();
+        let end = t0 + Duration::from_secs(6);
         let (files, refused) =
-            log_speaker_events(&dir, "x", &events, Some("abc"), &clock, t0).unwrap();
+            log_speaker_events(&dir, "x", &events, Some("abc"), &clock, t0, end).unwrap();
         let jsonl = fs::read_to_string(files.unwrap().jsonl).unwrap();
         assert_eq!(refused, 2);
         assert_eq!(jsonl.lines().count(), 2);
@@ -515,10 +528,54 @@ mod tests {
         let clock = RecordingClock::start(t0);
         let events = vec![msg("speaker_changed", "abc", 1_000, r#","name":"Ana""#)];
         let dir = temp_dir();
-        let (files, refused) = log_speaker_events(&dir, "x", &events, None, &clock, t0).unwrap();
+        let end = t0 + Duration::from_secs(6);
+        let (files, refused) =
+            log_speaker_events(&dir, "x", &events, None, &clock, t0, end).unwrap();
         assert_eq!(files, None);
         assert_eq!(refused, 1);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn events_after_the_end_of_the_run_are_refused() {
+        let t0 = Instant::now();
+        let clock = RecordingClock::start(t0);
+        let events = vec![
+            msg("speaker_changed", "abc", 5_000, r#","name":"Ana""#),
+            msg("speaker_changed", "abc", 9_000, r#","name":"Ben""#),
+        ];
+        let dir = temp_dir();
+        let end = t0 + Duration::from_secs(6);
+        let (files, refused) =
+            log_speaker_events(&dir, "x", &events, Some("abc"), &clock, t0, end).unwrap();
+        assert_eq!(refused, 1);
+        let jsonl = fs::read_to_string(files.unwrap().jsonl).unwrap();
+        assert_eq!(jsonl.lines().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_ended_call_is_not_counted_as_open() {
+        let t0 = Instant::now();
+        let events = vec![
+            msg("call_started", "a", 0, ""),
+            msg("call_ended", "a", 100, ""),
+            msg("call_started", "b", 200, ""),
+        ];
+        assert_eq!(bind_session(&events, t0), (Some("b".to_string()), None));
+    }
+
+    #[test]
+    fn a_blank_speaker_name_is_rejected_when_loading() {
+        let dir = temp_dir();
+        let p = dir.join("e.jsonl");
+        fs::write(
+            &p,
+            r#"{"v":1,"kind":"caption_block","meet_session":"a","at":1,"name":"  ","duration_ms":5}"#,
+        )
+        .unwrap();
+        assert!(load_events(&p).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 

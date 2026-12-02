@@ -131,10 +131,18 @@ fn vtt_time(ms: u64) -> String {
     )
 }
 
+const BLANK_NAME_LABEL: &str = "Unknown";
+
+/// A blank name would make `<v ></v>`, which is not a valid voice tag, so it reads "Unknown" in
+/// the VTT. The JSONL keeps the name exactly as received.
 fn vtt_escape(name: &str) -> String {
-    name.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    let collapsed = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let named = if collapsed.is_empty() {
+        BLANK_NAME_LABEL
+    } else {
+        &collapsed
+    };
+    named
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -260,6 +268,18 @@ mod tests {
             vtt.contains("<v A &lt;b&gt;&amp; Co>A &lt;b&gt;&amp; Co</v>"),
             "{vtt}"
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_blank_name_never_makes_an_empty_voice_tag() {
+        let dir = temp_dir();
+        let mut log = SpeakerLog::create(&dir, "x");
+        log.caption_block(1_000, 500, "  ", None).unwrap();
+        let files = log.finish().unwrap().unwrap();
+        let vtt = fs::read_to_string(files.vtt.unwrap()).unwrap();
+        assert!(!vtt.contains("<v >"), "{vtt}");
+        assert!(vtt.contains("<v Unknown>Unknown</v>"), "{vtt}");
         fs::remove_dir_all(&dir).unwrap();
     }
 
