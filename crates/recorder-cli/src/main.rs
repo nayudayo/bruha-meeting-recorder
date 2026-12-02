@@ -162,11 +162,12 @@ fn load_events(path: &Path) -> BoxResult<Vec<ExtensionMessage>> {
     Ok(events)
 }
 
-/// Which open call a manual recording takes names from, learned from the file's call_started and
-/// title messages.
+/// Which open call a manual recording takes names from, as the app would bind it at Start: only
+/// messages at or before the recording start (`at <= 0`) count, so a call that ends later stays
+/// bound.
 fn bind_session(events: &[ExtensionMessage], t0: Instant) -> (Option<String>, Option<String>) {
     let mut meets = ActiveMeets::new();
-    for msg in events {
+    for msg in events.iter().filter(|m| m.at <= 0) {
         let at = at_offset(t0, msg.at);
         match msg.kind {
             MsgKind::CallStarted => meets.started(&msg.meet_session, msg.title.as_deref(), at),
@@ -343,6 +344,15 @@ fn record(args: &RecordArgs) -> BoxResult<PathBuf> {
         }
     };
 
+    let total = |files: &[FinishedFile]| files.iter().map(|f| f.duration_ms).sum::<u64>();
+    manifest.duration_ms = total(&captured.mic).max(total(&captured.meeting));
+    manifest.tracks = [
+        track_entries(TrackKind::Mic, &captured.mic),
+        track_entries(TrackKind::Meeting, &captured.meeting),
+    ]
+    .concat();
+    manifest.pauses = clock.pauses();
+
     let (speaker_files, refused) =
         match log_speaker_events(&dir, &base, &events, bound.as_deref(), &clock, t0, end) {
             Ok(done) => done,
@@ -362,14 +372,6 @@ fn record(args: &RecordArgs) -> BoxResult<PathBuf> {
             "{refused} speaker event(s) ignored (paused, or from another call)"
         ));
     }
-    let total = |files: &[FinishedFile]| files.iter().map(|f| f.duration_ms).sum::<u64>();
-    manifest.duration_ms = total(&captured.mic).max(total(&captured.meeting));
-    manifest.tracks = [
-        track_entries(TrackKind::Mic, &captured.mic),
-        track_entries(TrackKind::Meeting, &captured.meeting),
-    ]
-    .concat();
-    manifest.pauses = clock.pauses();
     manifest.speaker_source = if speaker_files.is_some() {
         SpeakerSource::Captions
     } else {
@@ -560,10 +562,30 @@ mod tests {
         let t0 = Instant::now();
         let events = vec![
             msg("call_started", "a", 0, ""),
-            msg("call_ended", "a", 100, ""),
-            msg("call_started", "b", 200, ""),
+            msg("call_ended", "a", 0, ""),
+            msg("call_started", "b", 0, ""),
         ];
         assert_eq!(bind_session(&events, t0), (Some("b".to_string()), None));
+    }
+
+    #[test]
+    fn a_call_that_ends_mid_run_stays_bound_and_keeps_its_earlier_speakers() {
+        let t0 = Instant::now();
+        let events = vec![
+            msg("call_started", "a", 0, ""),
+            msg("speaker_changed", "a", 1_000, r#","name":"Ana""#),
+            msg("call_ended", "a", 3_000, ""),
+        ];
+        let (bound, warning) = bind_session(&events, t0);
+        assert_eq!((bound.as_deref(), warning), (Some("a"), None));
+        let clock = RecordingClock::start(t0);
+        let dir = temp_dir();
+        let end = t0 + Duration::from_secs(6);
+        let (files, refused) =
+            log_speaker_events(&dir, "x", &events, bound.as_deref(), &clock, t0, end).unwrap();
+        assert_eq!(refused, 0);
+        assert!(files.is_some());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -584,7 +606,7 @@ mod tests {
         let t0 = Instant::now();
         let events = vec![
             msg("call_started", "old-call", 0, ""),
-            msg("call_started", "new-call", 500, ""),
+            msg("call_started", "new-call", 0, ""),
         ];
         let (bound, warning) = bind_session(&events, t0);
         assert_eq!(bound.as_deref(), Some("new-call"));
