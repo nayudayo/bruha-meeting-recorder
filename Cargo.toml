@@ -23,4 +23,5 @@ serde_json = "1"
 thiserror = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 capture = { path = "crates/capture" }
+native-host = { path = "crates/native-host" }
 recorder-core = { path = "crates/recorder-core" }

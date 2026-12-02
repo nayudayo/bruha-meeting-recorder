@@ -1,6 +1,6 @@
 # Compile and unit-test the recorder crates on every OS the recorder ships on (plan Task 12, D7 A).
 # macOS and Windows have no local machine, so this run is the compile proof for their system-audio
-# backends. The `bundle` job (installers, bundled native host) is added in Task 14.
+# backends. The `bundle` job builds the installers with the Chrome native host inside (Task 14).
 name: build
 
 on:
@@ -47,7 +47,7 @@ jobs:
       # Audio process tap on macOS, WASAPI loopback on Windows. No runner has an audio device, so
       # the tests cover everything except the device itself.
       - name: Test recorder-core and capture
-        run: cargo test -p recorder-core -p capture --features capture/mic,capture/system
+        run: cargo test -p recorder-core -p capture -p native-host --features capture/mic,capture/system
 
       # The advisory database is the same on every OS and the lockfile covers all of them, so one
       # leg audits. Warnings fail the job so a new "unmaintained" advisory is seen; the known ones
@@ -57,3 +57,94 @@ jobs:
         run: |
           cargo install cargo-audit --locked
           cargo audit --deny warnings
+
+  # Unsigned installers per OS (D5 A), each with the Chrome native host bundled beside the app
+  # (Task 14). `tauri build` runs scripts/build-host.mjs as its before-build command, so the host
+  # for the target triple is always built first; the explicit step below makes a failure there
+  # show up on its own line.
+  bundle:
+    name: bundle (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install ${{ env.RUST_VERSION }} --profile minimal
+          rustup default ${{ env.RUST_VERSION }}
+          rustup target add ${{ matrix.target }}
+          rustc --version
+
+      - name: Linux system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev \
+            libpulse-dev libasound2-dev pkg-config cmake patchelf xdg-utils file
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install pnpm
+        run: npm install --global pnpm@10
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install JavaScript dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build the native host
+        run: node scripts/build-host.mjs --target ${{ matrix.target }}
+
+      - name: Build the installers
+        run: pnpm --filter app tauri build --target ${{ matrix.target }}
+
+      - name: List the bundles
+        run: find target/${{ matrix.target }}/release/bundle -type f \( -name '*.dmg' -o -name '*.msi' -o -name '*.exe' -o -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) -print
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installers-${{ matrix.os }}
+          if-no-files-found: error
+          path: |
+            target/${{ matrix.target }}/release/bundle/**/*.dmg
+            target/${{ matrix.target }}/release/bundle/**/*.msi
+            target/${{ matrix.target }}/release/bundle/nsis/*.exe
+            target/${{ matrix.target }}/release/bundle/**/*.deb
+            target/${{ matrix.target }}/release/bundle/**/*.rpm
+            target/${{ matrix.target }}/release/bundle/**/*.AppImage
+
+      # The extension is built in Task 15. Until `extension/dist` exists there is nothing to zip,
+      # and the job says so instead of failing.
+      - name: Extension build present?
+        id: extension
+        if: runner.os == 'Linux'
+        run: |
+          if [ -d extension/dist ] && [ -n "$(ls -A extension/dist)" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::extension/dist does not exist yet (Chrome extension is Task 15); uploading installers only."
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux' && steps.extension.outputs.present == 'true'
+        with:
+          name: chrome-extension
+          path: extension/dist

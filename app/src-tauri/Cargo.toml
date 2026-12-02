@@ -20,6 +20,8 @@ tauri-build = { version = "2", features = [] }
 capture = { workspace = true, features = ["mic", "system"] }
 chrono.workspace = true
 dirs = "=7.0.0"
+interprocess = "=2.4.11"
+native-host.workspace = true
 recorder-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true

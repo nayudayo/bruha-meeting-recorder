@@ -3,6 +3,7 @@
 //! and the OS.
 
 pub mod engine;
+pub mod ipc;
 pub mod keystore;
 pub mod recovery;
 pub mod settings;
@@ -11,8 +12,9 @@ pub mod tray;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use native_host::install::{EXTENSION_ID, ensure_host_manifest, host_path_beside};
 use recorder_core::manifest::RecordingManifest;
 use recorder_core::state::Event;
 use serde::Serialize;
@@ -22,6 +24,7 @@ use tauri_plugin_notification::NotificationExt;
 use crate::engine::{
     DeviceSources, Engine, Logger, Note, Notifier, UploadProgress, waiting_phase,
 };
+use crate::ipc::{Bridge, ConnEvent, Reply};
 use crate::keystore::Keystore;
 use crate::settings::{Settings, normalize_server_url};
 use crate::tray::{MenuAction, Os, TrayController};
@@ -36,7 +39,10 @@ struct Shared {
     keystore: Keystore,
     log_dir: PathBuf,
     recordings_dir: PathBuf,
+    /// True while a native host (Chrome with the extension) is connected; the Settings window
+    /// shows it.
     extension_connected: bool,
+    bridge: Bridge,
 }
 
 type SharedState = Arc<Mutex<Shared>>;
@@ -273,6 +279,79 @@ fn ack_consent(
     Ok(())
 }
 
+/// Runs one host-connection event through the bridge with the app state locked. The tray is not
+/// refreshed here (this may run on the main thread's lock path); the 1 s refresh loop shows the
+/// result.
+fn handle_conn_event(shared: &SharedState, event: ConnEvent) -> Reply {
+    let mut guard = lock(shared);
+    let Shared { engine, bridge, extension_connected, .. } = &mut *guard;
+    let reply = match event {
+        ConnEvent::Opened(conn) => {
+            bridge.opened(conn);
+            Reply::Ok
+        }
+        ConnEvent::Line { conn, line, receipt } => bridge.line(engine, conn, &line, receipt),
+        ConnEvent::Unreadable { why, .. } => bridge.invalid(engine, &why),
+        ConnEvent::Closed(conn) => {
+            bridge.closed(engine, conn, Instant::now());
+            Reply::Ok
+        }
+    };
+    *extension_connected = bridge.connected();
+    reply
+}
+
+/// Opens the socket the native host connects to, and starts the timer that ends a Meet recording
+/// whose Chrome has been gone for the grace period.
+fn start_bridge(shared: &SharedState) {
+    match native_host::socket::listen() {
+        Ok(listener) => {
+            let for_events = shared.clone();
+            ipc::serve(listener, Arc::new(move |event| handle_conn_event(&for_events, event)));
+            let for_timer = shared.clone();
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(ipc::LIVENESS_POLL);
+                    let mut guard = lock(&for_timer);
+                    let Shared { engine, bridge, .. } = &mut *guard;
+                    bridge.poll_due(engine, Instant::now());
+                }
+            });
+        }
+        Err(e) => {
+            let mut guard = lock(shared);
+            guard.engine.log().error(&format!("could not open the Chrome bridge socket: {e}"));
+            // Without the socket the extension cannot reach the app, so auto-start cannot work.
+            guard.engine.set_detector_broken(true);
+        }
+    }
+}
+
+/// Points Chrome at the host binary that ships beside this executable. Runs on every launch, so
+/// the manifest follows the app if it moves.
+fn install_host_manifest(log: &Logger) {
+    let host = match std::env::current_exe() {
+        Ok(exe) => host_path_beside(&exe),
+        Err(e) => {
+            log.warn(&format!("native host manifest not installed: {e}"));
+            return;
+        }
+    };
+    // An empty file is the build-time stand-in for a debug build that never ran build-host.mjs.
+    let built = std::fs::metadata(&host).is_ok_and(|m| m.len() > 0);
+    if !built {
+        log.warn(&format!(
+            "native host missing or empty at {}; Chrome cannot reach the app",
+            host.display()
+        ));
+        return;
+    }
+    match ensure_host_manifest(EXTENSION_ID, &host) {
+        Ok(manifest) => log.info(&format!("native host manifest at {}", manifest.display())),
+        Err(e) => log.warn(&format!("native host manifest not installed: {e}")),
+    }
+}
+
 fn spawn_refresh_loop(
     app: AppHandle,
     shared: SharedState,
@@ -360,7 +439,10 @@ pub fn run() {
                 log_dir,
                 recordings_dir,
                 extension_connected: false,
+                bridge: Bridge::new(),
             }));
+            install_host_manifest(&log);
+            start_bridge(&shared);
             let status = lock(&shared).engine.status();
             let controller = TrayController::new(&handle, &status, Os::current())?;
             let tray_slot: TraySlot = Arc::new(Mutex::new(Some(controller)));

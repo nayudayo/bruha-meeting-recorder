@@ -65,6 +65,7 @@ pub enum Note {
     Saved { folder: String },
     MeetingSilent,
     SaveIncomplete,
+    ChromeClosed,
 }
 
 impl Note {
@@ -90,6 +91,7 @@ impl Note {
             Note::SaveIncomplete => "Saving took too long. Your files are on the Desktop and \
                 will be finished the next time Bruha Recorder starts."
                 .into(),
+            Note::ChromeClosed => "Chrome closed — recording stopped and saved.".into(),
         }
     }
 }
@@ -458,10 +460,27 @@ impl Engine {
     /// Runs `event` through the state machine and applies what it asks for. Returns the effects
     /// the state machine produced.
     pub fn handle(&mut self, event: Event) -> Vec<Effect> {
-        self.stop_reason = match &event {
+        let reason = match &event {
             Event::MeetEnded { .. } => "call_ended",
             _ => "manual",
         };
+        self.handle_for(event, reason)
+    }
+
+    /// The native host for `meet_session` stayed gone past its grace period (Chrome quit or
+    /// crashed). Stops a recording bound to that call and records why.
+    pub fn handle_host_gone(&mut self, meet_session: String) -> Vec<Effect> {
+        self.handle_for(Event::MeetEnded { meet_session }, "host_gone")
+    }
+
+    /// Tells the user a Meet recording was saved because Chrome went away, and counts it.
+    pub fn chrome_closed(&mut self) {
+        self.usage.record("auto_stops.host_gone", 1);
+        self.notifier.notify(Note::ChromeClosed);
+    }
+
+    fn handle_for(&mut self, event: Event, reason: &'static str) -> Vec<Effect> {
+        self.stop_reason = reason;
         let consent = self.settings.to_state();
         let (next, effects) = step(&self.state, event, &consent);
         self.state = next;
@@ -1105,6 +1124,39 @@ mod tests {
         assert!((300..=2000).contains(&m.duration_ms), "{}", m.duration_ms);
         assert_eq!(rig.stopped.lock().unwrap().len(), 1);
         assert!(rig.notes.all().contains(&Note::Started));
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn a_gone_host_stops_a_meet_recording_and_is_counted_under_its_own_reason() {
+        let mut rig = rig_with(Settings { meet_auto_start: true, ..consented() }, |_| {});
+        rig.engine.handle(Event::MeetStarted {
+            meet_session: "abc-defg-hij".into(),
+            title: "Weekly sync".into(),
+        });
+        thread::sleep(Duration::from_millis(100));
+        let effects = rig.engine.handle_host_gone("abc-defg-hij".into());
+        assert!(effects.contains(&Effect::StopAndSave), "{effects:?}");
+        rig.engine.chrome_closed();
+
+        assert_eq!(rig.engine.state(), &State::Idle);
+        assert_eq!(rig.engine.usage.total("recordings_stopped.host_gone"), 1);
+        assert_eq!(rig.engine.usage.total("auto_stops.host_gone"), 1);
+        assert!(rig.notes.all().contains(&Note::ChromeClosed));
+        assert_eq!(Note::ChromeClosed.text(), "Chrome closed — recording stopped and saved.");
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn a_gone_host_leaves_a_manual_recording_running() {
+        let mut rig = rig();
+        rig.engine.meets.started("abc-defg-hij", Some("Weekly sync"), Instant::now());
+        rig.engine.manual_start();
+        thread::sleep(Duration::from_millis(100));
+        let effects = rig.engine.handle_host_gone("abc-defg-hij".into());
+        assert!(!effects.contains(&Effect::StopAndSave), "{effects:?}");
+        assert!(matches!(rig.engine.state(), State::Recording { .. }));
+        rig.engine.handle(Event::Stop);
         cleanup(&rig);
     }
 
