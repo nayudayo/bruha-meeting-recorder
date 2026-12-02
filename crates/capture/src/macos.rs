@@ -118,9 +118,9 @@ fn run(sink: BlockSink, ready: Sender<Result<()>>, stop: Receiver<()>) {
 /// Everything that must outlive the running device. Fields drop in declaration order: the device
 /// stops first, then the callback context it was calling, then the tap.
 struct Session {
-    _started: ca::StartedDevice<ca::AggregateDevice>,
+    _started: ca::hardware::StartedDevice<ca::AggregateDevice>,
     _ctx: Box<TapCtx>,
-    _tap: ca::TapGuard,
+    _tap: ca::hardware_tapping::TapGuard,
 }
 
 impl Session {
