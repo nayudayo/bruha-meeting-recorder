@@ -75,20 +75,26 @@ function guardLocal() {
 }
 
 /** A request with a chosen Host header and no redirects (undici's fetch would drop the header). */
-function rawGet(addr, host, pathname) {
+function rawFetch(addr, host, pathname) {
   const [hostname, port] = addr.split(":");
   return new Promise((resolve, reject) => {
     const req = http.request(
       { host: hostname, port: Number(port), path: pathname, method: "GET", headers: { Host: host } },
       (res) => {
-        res.resume();
-        res.on("end", () => resolve(res.statusCode));
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          body += chunk;
+        });
+        res.on("end", () => resolve({ status: res.statusCode, location: res.headers.location, body }));
       },
     );
     req.on("error", reject);
     req.end();
   });
 }
+
+const rawGet = async (addr, host, pathname) => (await rawFetch(addr, host, pathname)).status;
 
 function runCli(args, { expectOk = true, secret } = {}) {
   const result = spawnSync(CLI, args, { encoding: "utf8" });
@@ -131,10 +137,13 @@ const sizeOf = (dir, suffix) => {
 async function main() {
   guardLocal();
   check(fs.existsSync(CLI), `${CLI} is missing: run cargo build -p recorder-cli`);
-  const work = fs.mkdtempSync(path.join(repo, "tmp", "e2e-"));
-  const { chromium } = await import(PLAYWRIGHT);
-  const browser = await chromium.launch({ headless: true });
+  let work;
+  let browser;
   try {
+    fs.mkdirSync(path.join(repo, "tmp"), { recursive: true });
+    work = fs.mkdtempSync(path.join(repo, "tmp", "e2e-"));
+    const { chromium } = await import(PLAYWRIGHT);
+    browser = await chromium.launch({ headless: true });
     const context = await browser.newContext({ baseURL: SERVER });
     const page = await context.newPage();
 
@@ -208,16 +217,36 @@ async function main() {
     console.log(`     Mic: ${bytes} bytes downloaded = ${local} bytes on disk`);
 
     say("Signed out, the same file URL answers 401; signed in as staff2 it redirects (303)");
-    const signedOut = await rawGet(NO_BYPASS_ADDR, NO_BYPASS_HOST, micHref);
+    // `os.bruha.test` is a second os host outside `.localhost` (web/src/shared/hosts.ts:25), so the app
+    // routes it like os.localhost but the dev bypass does not sign it in. Two checks keep a host-level
+    // rejection from passing as auth: the page redirects to sign-in (the host reached the os app), and
+    // the download's 401 carries the route's own message (route.ts: "Sign in to download recordings.").
+    const page401 = await rawFetch(NO_BYPASS_ADDR, NO_BYPASS_HOST, "/recordings");
+    check(
+      page401.status >= 300 && page401.status < 400 && /login/i.test(page401.location ?? ""),
+      `signed out, /recordings answered ${page401.status} ${page401.location}; expected a redirect to sign-in`,
+    );
+    const denied = await rawFetch(NO_BYPASS_ADDR, NO_BYPASS_HOST, micHref);
+    const signedOut = denied.status;
     check(signedOut === 401, `signed out, Mic answered ${signedOut}, not 401`);
+    check(
+      denied.body === "Sign in to download recordings.",
+      `the 401 is not the download route's own answer: "${denied.body.slice(0, 80)}"`,
+    );
     const signedIn = await rawGet(LOOPBACK_ADDR, SERVER_URL.host, micHref);
     check(signedIn === 303, `signed in, Mic answered ${signedIn}, not 303`);
     console.log(`     signed out ${signedOut} (Host ${NO_BYPASS_HOST}), signed in ${signedIn}`);
 
     say("Another staff member's recording shows no Delete to staff2");
-    const staff1Row = page.locator('[data-testid="recording-row"][data-state="uploading"]').first();
-    await staff1Row.waitFor();
-    check((await staff1Row.getByTestId("recording-menu").count()) === 0, "staff2 sees a menu on staff1's recording");
+    // Rows with no menu are other people's; the seed's staff1 recording (still uploading) is one of them.
+    const notMine = page
+      .locator('[data-testid="recording-row"][data-state="uploading"]')
+      .filter({ hasNot: page.getByTestId("recording-menu") });
+    await notMine.first().waitFor();
+    check(
+      (await page.locator('[data-testid="recording-menu"][data-owner="other"]').count()) === 0,
+      "staff2 sees a menu on someone else's recording",
+    );
     check((await syncRow.getByTestId("recording-menu").count()) === 1, "staff2 has no menu on their own recording");
 
     say("Delete E2E manual: the row leaves and its file answers 404");
@@ -249,8 +278,8 @@ async function main() {
 
     console.log("E2E PASS");
   } finally {
-    await browser.close();
-    fs.rmSync(work, { recursive: true, force: true });
+    await browser?.close();
+    if (work) fs.rmSync(work, { recursive: true, force: true });
   }
 }
 
