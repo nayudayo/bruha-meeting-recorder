@@ -44,10 +44,12 @@ struct Reply {
     status: u16,
     body: String,
     headers: Vec<(String, String)>,
+    /// How long the server waits before it answers.
+    delay: Duration,
 }
 
 fn reply(status: u16, body: &str) -> Reply {
-    Reply { status, body: body.to_string(), headers: Vec::new() }
+    Reply { status, body: body.to_string(), headers: Vec::new(), delay: Duration::ZERO }
 }
 
 struct FakeServer {
@@ -161,6 +163,7 @@ fn serve(
         .get_mut(&format!("{method} {route}"))
         .and_then(VecDeque::pop_front)
         .unwrap_or_else(|| reply(599, r#"{"error":"unscripted"}"#));
+    std::thread::sleep(answer.delay);
     let mut out = format!(
         "HTTP/1.1 {} X\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n",
         answer.status,
@@ -422,7 +425,7 @@ fn upload_a_503_ends_the_run_and_waits_for_the_backoff_then_succeeds() {
     let ItemState::Failed { attempts, next_at, .. } = rig.state() else { panic!("not failed") };
     assert_eq!(attempts, 1);
     let next_at = next_at.expect("a retry time");
-    assert!(next_at >= now && next_at <= now + Duration::from_secs(30));
+    assert!(next_at >= now && next_at <= now + Duration::from_secs(31));
 
     // Not due yet: nothing is sent.
     let before = rig.server.seen().len();
@@ -575,10 +578,55 @@ fn upload_a_429_retry_after_sets_the_next_try_to_that_many_seconds() {
     rig.server.on("POST /api/recordings", vec![limited]);
     let now = SystemTime::now();
     assert!(matches!(rig.run_at(now), RunOutcome::Failed(..)));
-    assert!(matches!(
-        rig.state(),
-        ItemState::Failed { next_at: Some(at), .. } if at == now + Duration::from_secs(45)
-    ));
+    let after = SystemTime::now();
+    let ItemState::Failed { next_at: Some(at), .. } = rig.state() else { panic!("no retry time") };
+    assert!(at >= now + Duration::from_secs(45) && at <= after + Duration::from_secs(45));
+}
+
+#[test]
+fn upload_the_wait_counts_from_the_failure_not_from_the_start_of_the_run() {
+    let mut rig = rig(false);
+    let mut slow = reply(429, r#"{"error":"rate_limited"}"#);
+    slow.headers.push(("Retry-After".into(), "1".into()));
+    slow.delay = Duration::from_millis(1500);
+    rig.server.on("POST /api/recordings", vec![slow]);
+    let now = SystemTime::now();
+    assert!(matches!(rig.run_at(now), RunOutcome::Failed(..)));
+    let ItemState::Failed { next_at: Some(at), .. } = rig.state() else { panic!("no retry time") };
+    assert!(at > SystemTime::now(), "the retry time is already in the past");
+    assert_eq!(rig.run_at(SystemTime::now()), RunOutcome::Idle);
+}
+
+#[test]
+fn upload_a_create_answer_over_sixteen_kib_is_read_whole() {
+    let mut rig = rig(false);
+    let pad = "x".repeat(8_000);
+    let list: Vec<String> = THREE
+        .iter()
+        .enumerate()
+        .map(|(i, (kind, part))| {
+            format!(
+                r#"{{"fileId":"{}","kind":"{kind}","part":{part},"signedUrl":"http://127.0.0.1:{}/put/{}?token={pad}"}}"#,
+                Uuid::new_v4(),
+                rig.server.port,
+                i + 1
+            )
+        })
+        .collect();
+    let big = reply(201, &format!(r#"{{"recordingId":"{}","uploads":[{}]}}"#, Uuid::new_v4(), list.join(",")));
+    assert!(big.body.len() > 16 * 1024);
+    rig.server.on("POST /api/recordings", vec![big]);
+    rig.ok_tail(&[1, 2, 3]);
+    let id = rig.queue.items()[0].id;
+    assert_eq!(rig.run(), RunOutcome::Uploaded(id));
+}
+
+#[test]
+fn upload_a_create_answer_that_cannot_be_read_is_retried_later() {
+    let mut rig = rig(false);
+    rig.server.on("POST /api/recordings", vec![reply(200, "<html>not json</html>")]);
+    assert!(matches!(rig.run(), RunOutcome::Failed(..)));
+    assert!(matches!(rig.state(), ItemState::Failed { attempts: 1, next_at: Some(_), .. }));
 }
 
 #[test]

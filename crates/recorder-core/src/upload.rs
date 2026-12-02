@@ -42,6 +42,8 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 /// Finished (done or dropped) items kept in the queue file; older ones are forgotten.
 const FINISHED_KEPT: usize = 50;
 const BODY_READ_LIMIT: u64 = 16 * 1024;
+/// A `create` answer holds one signed URL (a few hundred bytes) per file, up to 45 files.
+const CREATE_READ_LIMIT: u64 = 1024 * 1024;
 
 /// The reason texts the tray recognises (`uploader` maps them to its failure lines).
 pub const ERR_KEY_REJECTED: &str = "Key not accepted — replace it in Settings";
@@ -576,6 +578,7 @@ struct UploadTarget {
 
 /// The server's answer text, or why the call ended the pass.
 fn exchange(op: Op, request: RequestBuilder) -> std::result::Result<String, Stop> {
+    let limit = if op == Op::Create { CREATE_READ_LIMIT } else { BODY_READ_LIMIT };
     // The error text drops the URL: a signed upload URL carries a token.
     let lost = |e: reqwest::Error| Stop::Retry {
         reason: format!("{ERR_NO_CONNECTION}: {}", e.without_url()),
@@ -591,7 +594,7 @@ fn exchange(op: Op, request: RequestBuilder) -> std::result::Result<String, Stop
         .map(|secs| Duration::from_secs(secs).min(RETRY_AFTER_CAP));
     let mut raw = Vec::new();
     response
-        .take(BODY_READ_LIMIT)
+        .take(limit)
         .read_to_end(&mut raw)
         .map_err(|e| Stop::Retry {
             reason: format!("{ERR_NO_CONNECTION}: answer cut off ({e})"),
@@ -761,7 +764,10 @@ fn run_cycle(
     let request = ctx.api("api/recordings").json(&create_body(ctx.manifest, ctx.files));
     let answer = exchange(Op::Create, request)?;
     let created: Created =
-        serde_json::from_str(&answer).map_err(|_| Stop::Failed(MSG_BAD_ANSWER.into()))?;
+        serde_json::from_str(&answer).map_err(|_| Stop::Retry {
+            reason: MSG_BAD_ANSWER.into(),
+            retry_after: None,
+        })?;
 
     let mut todo = Vec::new();
     for target in &created.uploads {
@@ -858,8 +864,12 @@ fn upload_one(
             }
             Err(Stop::Retry { reason, retry_after }) => {
                 attempts += 1;
+                // The wait counts from the failure, not from when the tick began: an upload can
+                // run for minutes before it fails. `now` stays a floor for callers that pass a
+                // later time.
+                let failed_at = now.max(SystemTime::now());
                 let next_at = (attempts < MAX_ATTEMPTS).then(|| {
-                    now + retry_after.unwrap_or_else(|| backoff(attempts - 1, BACKOFF_BASE_MS, &mut rng))
+                    failed_at + retry_after.unwrap_or_else(|| backoff(attempts - 1, BACKOFF_BASE_MS, &mut rng))
                 });
                 return fail(queue, id, attempts, &reason, next_at, None);
             }
