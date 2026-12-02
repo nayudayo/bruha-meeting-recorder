@@ -13,6 +13,8 @@ use recorder_core::manifest::{self, ManifestStatus, RecordingManifest, SpeakerSo
 use recorder_core::naming::{self, TrackKind};
 use recorder_core::sidecar;
 
+use crate::engine::Logger;
+
 const SAMPLE_RATE: u64 = 48_000;
 const OGG_HEADER_LEN: usize = 27;
 const EOS_FLAG: u8 = 0x04;
@@ -219,12 +221,27 @@ fn recover(dir: &Path, manifest_path: &Path, mut manifest: RecordingManifest) ->
     let mut sums = Vec::new();
     for kind in [TrackKind::Mic, TrackKind::Meeting] {
         let parts = part_paths(dir, &base, kind);
-        for part in &parts {
-            repair_part(part)?;
+        let repaired = parts
+            .iter()
+            .try_for_each(|part| repair_part(part))
+            .and_then(|()| track_entries(kind, &parts));
+        match repaired {
+            Ok(entries) => {
+                sums.push(entries.iter().map(|e| e.duration_ms).sum::<u64>());
+                tracks.extend(entries);
+            }
+            // A part that is not audio at all (a crash before the first page) costs that track
+            // only; the other track is still recovered. Write errors stay loud.
+            Err(RecoveryError::NotOpus { path }) => {
+                sums.push(0);
+                manifest.warnings.push(format!(
+                    "{} track could not be recovered: {} is damaged",
+                    if kind == TrackKind::Mic { "mic" } else { "meeting" },
+                    path.display()
+                ));
+            }
+            Err(e) => return Err(e),
         }
-        let entries = track_entries(kind, &parts)?;
-        sums.push(entries.iter().map(|e| e.duration_ms).sum::<u64>());
-        tracks.extend(entries);
     }
     // The mic track sets the duration; the meeting track stands in when the mic track failed.
     let duration_ms = if sums[0] > 0 { sums[0] } else { sums[1] };
@@ -252,9 +269,9 @@ fn recover(dir: &Path, manifest_path: &Path, mut manifest: RecordingManifest) ->
 }
 
 /// Repairs every recording under `root` whose manifest says `Recording` and returns them, ready to
-/// be queued for upload. A recording that cannot be repaired is reported on stderr and skipped, so
-/// one damaged folder never hides the rest.
-pub fn scan(root: &Path) -> Vec<RecoveredRecording> {
+/// be queued for upload. A recording that cannot be repaired is reported in the app log and
+/// skipped, so one damaged folder never hides the rest.
+pub fn scan(root: &Path, log: &Logger) -> Vec<RecoveredRecording> {
     let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();
     };
@@ -277,7 +294,7 @@ pub fn scan(root: &Path) -> Vec<RecoveredRecording> {
         {
             Ok(m) => m,
             Err(e) => {
-                eprintln!("recovery: {} is not readable: {e}", manifest_path.display());
+                log.error(&format!("recovery: {} is not readable: {e}", manifest_path.display()));
                 continue;
             }
         };
@@ -286,7 +303,7 @@ pub fn scan(root: &Path) -> Vec<RecoveredRecording> {
         }
         match recover(&dir, &manifest_path, manifest) {
             Ok(done) => found.push(done),
-            Err(e) => eprintln!("recovery: {} could not be recovered: {e}", dir.display()),
+            Err(e) => log.error(&format!("recovery: {} could not be recovered: {e}", dir.display())),
         }
     }
     found
@@ -401,7 +418,7 @@ mod tests {
         let manifest_path = dir.join(naming::manifest_file(base));
         manifest::write_atomic(&manifest_path, &manifest).unwrap();
 
-        let recovered = scan(&root);
+        let recovered = scan(&root, &Logger::default());
         assert_eq!(recovered.len(), 1);
         let m = &recovered[0].manifest;
         assert_eq!(m.status, ManifestStatus::Interrupted);
@@ -423,7 +440,29 @@ mod tests {
         // The manifest on disk says the same, so a second scan finds nothing left to do.
         let on_disk: RecordingManifest = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
         assert_eq!(on_disk.status, ManifestStatus::Interrupted);
-        assert!(scan(&root).is_empty());
+        assert!(scan(&root, &Logger::default()).is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_mic_part_costs_only_that_track() {
+        let root = temp_dir();
+        let base = "2026-12-01 14.30 Weekly sync";
+        let dir = root.join(base);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(naming::track_file(base, TrackKind::Mic, 1)), b"junk").unwrap();
+        crashed_track(&dir, base, TrackKind::Meeting, 404);
+        let manifest_path = dir.join(naming::manifest_file(base));
+        manifest::write_atomic(&manifest_path, &recording_manifest("2026-12-01T14:30:00+08:00", vec![])).unwrap();
+
+        let recovered = scan(&root, &Logger::default());
+        assert_eq!(recovered.len(), 1, "the good meeting track is still recovered");
+        let m = &recovered[0].manifest;
+        assert_eq!(m.status, ManifestStatus::Interrupted);
+        assert_eq!(m.tracks.len(), 1);
+        assert_eq!(m.tracks[0].kind, TrackKind::Meeting);
+        assert!((3900..=4100).contains(&m.duration_ms), "the meeting track stands in: {}", m.duration_ms);
+        assert!(m.warnings.iter().any(|w| w.contains("mic track could not be recovered")), "{:?}", m.warnings);
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -456,8 +495,8 @@ mod tests {
         let mut manifest = recording_manifest("2026-12-01T14:30:00+08:00", vec![]);
         manifest.status = ManifestStatus::Complete;
         manifest::write_atomic(&dir.join(naming::manifest_file(base)), &manifest).unwrap();
-        assert!(scan(&root).is_empty());
-        assert!(scan(&root.join("missing")).is_empty());
+        assert!(scan(&root, &Logger::default()).is_empty());
+        assert!(scan(&root.join("missing"), &Logger::default()).is_empty());
         fs::remove_dir_all(&root).unwrap();
     }
 }

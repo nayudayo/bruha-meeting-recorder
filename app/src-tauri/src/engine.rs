@@ -814,6 +814,7 @@ impl Engine {
         let mut mic = Vec::new();
         let mut meeting = Vec::new();
         let mut failures = Vec::new();
+        let mut timed_out = false;
         for run in active.tracks {
             let name = track_name(run.kind);
             let overruns = run.counters.overruns.load(Ordering::SeqCst);
@@ -825,9 +826,12 @@ impl Engine {
                         TrackKind::Meeting => meeting = files,
                     }
                 }
-                None => failures.push(format!(
-                    "{name} writer did not finish in time; the file may be cut short"
-                )),
+                None => {
+                    timed_out = true;
+                    failures.push(format!(
+                        "{name} writer did not finish in time; the file may be cut short"
+                    ));
+                }
             }
             warnings.extend(run.counters.take_notes());
             if overruns > 0 {
@@ -865,7 +869,11 @@ impl Engine {
             SpeakerSource::None
         };
         manifest.ended_at = Some(rfc3339(Local::now().fixed_offset()));
-        manifest.status = if failures.is_empty() {
+        // A writer that missed the budget may still be writing. Its manifest stays `Recording`, so
+        // the next launch's recovery scan repairs the files and queues it; it is not handed on.
+        manifest.status = if timed_out {
+            ManifestStatus::Recording
+        } else if failures.is_empty() {
             ManifestStatus::Complete
         } else {
             ManifestStatus::Interrupted
@@ -886,7 +894,16 @@ impl Engine {
         let reason = self.stop_reason;
         self.usage.record(&format!("recordings_stopped.{reason}"), 1);
 
+        // The silence alert belongs to the recording that raised it; leaving it would hide the
+        // upload states behind it in the idle menu.
+        if self.alert == Some(Alert::MeetingSilent) {
+            self.alert = None;
+        }
         self.state = step(&self.state, Event::Saved, &self.settings.to_state()).0;
+        self.flush_usage();
+        if timed_out {
+            return;
+        }
         (self.on_stopped)(active.manifest_path.clone());
         self.notifier.notify(Note::Saved { folder: active.base });
     }
@@ -1257,6 +1274,32 @@ mod tests {
         rig.engine.handle(Event::Stop);
         let m = read_manifest(&only_folder(&rig.root));
         assert!(m.warnings.iter().any(|w| w.contains("silent")), "{:?}", m.warnings);
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn the_silence_alert_ends_with_its_recording_so_upload_states_show_again() {
+        let mut rig = rig_with(consented(), |f| f.system_level = 0.0);
+        rig.engine.silence_window_ms = 300;
+        rig.engine.manual_start();
+        thread::sleep(Duration::from_millis(900));
+        rig.engine.tick();
+        assert_eq!(rig.engine.status().alert, Some(Alert::MeetingSilent));
+        rig.engine.handle(Event::Stop);
+        assert_eq!(rig.engine.status().alert, None);
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn stopping_writes_the_usage_counters_to_disk_at_once() {
+        let mut rig = rig();
+        let usage = rig.root.parent().unwrap().join("usage.json");
+        rig.engine = rig.engine.with_usage_file(usage.clone());
+        rig.engine.manual_start();
+        thread::sleep(Duration::from_millis(100));
+        rig.engine.handle(Event::Stop);
+        let on_disk = Usage::load(&usage).unwrap();
+        assert_eq!(on_disk.total("recordings_stopped.manual"), 1);
         cleanup(&rig);
     }
 

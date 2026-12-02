@@ -37,10 +37,13 @@ struct Shared {
     log_dir: PathBuf,
     recordings_dir: PathBuf,
     extension_connected: bool,
-    tray: Option<TrayController>,
 }
 
 type SharedState = Arc<Mutex<Shared>>;
+/// The native tray lives behind its own lock. Its `set_text` and `set_menu` calls wait for the
+/// main thread, and the main thread takes the `Shared` lock in menu and command handlers, so the
+/// tray call must never run while `Shared` is held.
+type TraySlot = Arc<Mutex<Option<TrayController>>>;
 
 fn lock(shared: &SharedState) -> MutexGuard<'_, Shared> {
     // A poisoned lock means a thread panicked mid-update; the data is still the best we have.
@@ -124,14 +127,22 @@ fn open_settings(app: &AppHandle) {
     open_window(app, SETTINGS_WINDOW, "index.html", "Bruha Recorder Settings");
 }
 
-fn refresh_tray(app: &AppHandle, shared: &SharedState) {
-    let mut guard = lock(shared);
-    let status = guard.engine.status();
-    if let Some(tray) = guard.tray.as_mut() {
+/// Never call this from the main thread: the native menu calls wait for it. Handlers use
+/// [`request_refresh`].
+fn refresh_tray(app: &AppHandle, shared: &SharedState, tray: &TraySlot) {
+    let status = lock(shared).engine.status();
+    let mut slot = tray.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(tray) = slot.as_mut() {
         if let Err(e) = tray.refresh(app, &status, Os::current()) {
-            eprintln!("tray not updated: {e}");
+            lock(shared).engine.log().warn(&format!("tray not updated: {e}"));
         }
     }
+}
+
+/// Refreshes the tray on a short-lived thread, so a handler on the main thread never waits on it.
+fn request_refresh(app: &AppHandle, shared: &SharedState, tray: &TraySlot) {
+    let (app, shared, tray) = (app.clone(), shared.clone(), tray.clone());
+    std::thread::spawn(move || refresh_tray(&app, &shared, &tray));
 }
 
 fn persist(shared: &mut Shared, settings: Settings) -> Result<(), String> {
@@ -152,7 +163,7 @@ fn note_waiting(shared: &mut Shared, manifest_path: &Path) {
     shared.engine.set_upload(phase.map(|phase| UploadProgress { title, phase }));
 }
 
-fn handle_menu(app: &AppHandle, shared: &SharedState, action: MenuAction) {
+fn handle_menu(app: &AppHandle, shared: &SharedState, tray: &TraySlot, action: MenuAction) {
     match action {
         MenuAction::FinishSetup => open_consent(app),
         MenuAction::OpenSettings => open_settings(app),
@@ -197,7 +208,7 @@ fn handle_menu(app: &AppHandle, shared: &SharedState, action: MenuAction) {
                     _ => {}
                 }
             }
-            refresh_tray(app, shared);
+            request_refresh(app, shared, tray);
         }
     }
 }
@@ -223,6 +234,7 @@ fn get_settings(shared: State<'_, SharedState>) -> Result<SettingsView, String> 
 fn save_settings(
     app: AppHandle,
     shared: State<'_, SharedState>,
+    tray: State<'_, TraySlot>,
     settings: Settings,
 ) -> Result<(), String> {
     let server_url = normalize_server_url(settings.server_url.as_deref()).map_err(|e| e.to_string())?;
@@ -234,7 +246,7 @@ fn save_settings(
             Settings { server_url, consent_acknowledged: consent, ..settings },
         )?;
     }
-    refresh_tray(&app, &shared);
+    request_refresh(&app, &shared, &tray);
     Ok(())
 }
 
@@ -244,7 +256,11 @@ fn set_key(shared: State<'_, SharedState>, key: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn ack_consent(app: AppHandle, shared: State<'_, SharedState>) -> Result<(), String> {
+fn ack_consent(
+    app: AppHandle,
+    shared: State<'_, SharedState>,
+    tray: State<'_, TraySlot>,
+) -> Result<(), String> {
     {
         let mut guard = lock(&shared);
         let next = Settings { consent_acknowledged: true, ..guard.engine.settings().clone() };
@@ -253,11 +269,16 @@ fn ack_consent(app: AppHandle, shared: State<'_, SharedState>) -> Result<(), Str
     if let Some(window) = app.get_webview_window(CONSENT_WINDOW) {
         let _ = window.close();
     }
-    refresh_tray(&app, &shared);
+    request_refresh(&app, &shared, &tray);
     Ok(())
 }
 
-fn spawn_refresh_loop(app: AppHandle, shared: SharedState, stopped: Receiver<PathBuf>) {
+fn spawn_refresh_loop(
+    app: AppHandle,
+    shared: SharedState,
+    tray: TraySlot,
+    stopped: Receiver<PathBuf>,
+) {
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(REFRESH_EVERY);
@@ -268,7 +289,7 @@ fn spawn_refresh_loop(app: AppHandle, shared: SharedState, stopped: Receiver<Pat
                 }
                 guard.engine.tick();
             }
-            refresh_tray(&app, &shared);
+            refresh_tray(&app, &shared, &tray);
         }
     });
 }
@@ -316,7 +337,7 @@ pub fn run() {
             });
 
             // Recordings a crash left half-written become ordinary finished ones.
-            for recovered in recovery::scan(&recordings_dir) {
+            for recovered in recovery::scan(&recordings_dir, &log) {
                 log.warn(&format!(
                     "recovered {} after a crash",
                     recovered.manifest_path.display()
@@ -331,24 +352,22 @@ pub fn run() {
                 log_dir,
                 recordings_dir,
                 extension_connected: false,
-                tray: None,
             }));
-            {
-                let mut guard = lock(&shared);
-                let status = guard.engine.status();
-                guard.tray = Some(TrayController::new(&handle, &status, Os::current())?);
-            }
-            let for_menu = shared.clone();
+            let status = lock(&shared).engine.status();
+            let controller = TrayController::new(&handle, &status, Os::current())?;
+            let tray_slot: TraySlot = Arc::new(Mutex::new(Some(controller)));
+            let (for_menu, for_tray) = (shared.clone(), tray_slot.clone());
             let menu_app = handle.clone();
             if let Some(tray) = handle.tray_by_id("recorder") {
                 tray.on_menu_event(move |_app, event| {
                     if let Some(action) = MenuAction::from_id(event.id().as_ref()) {
-                        handle_menu(&menu_app, &for_menu, action);
+                        handle_menu(&menu_app, &for_menu, &for_tray, action);
                     }
                 });
             }
             app.manage(shared.clone());
-            spawn_refresh_loop(handle.clone(), shared.clone(), stopped_rx);
+            app.manage(tray_slot.clone());
+            spawn_refresh_loop(handle.clone(), shared.clone(), tray_slot, stopped_rx);
             if !settings.consent_acknowledged {
                 open_consent(&handle);
             }
