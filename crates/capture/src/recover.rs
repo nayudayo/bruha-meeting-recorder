@@ -252,7 +252,8 @@ fn supervise<B: Backend>(
                     bound = device;
                     stream = Some(opened);
                 }
-                Err(_) => {
+                Err(e) => {
+                    counters.reopen_failed(Instant::now(), e.to_string());
                     attempt = attempt.saturating_add(1);
                     retry_at = Instant::now() + policy.retry_delay(attempt);
                 }
@@ -315,6 +316,8 @@ mod tests {
         default: Arc<Mutex<Option<Device>>>,
         events: Arc<Mutex<Option<Sender<StreamEvent>>>>,
         opens: Arc<AtomicUsize>,
+        /// When set, every open fails with this message (a refusal other than "no microphone").
+        refuse: Arc<Mutex<Option<String>>>,
     }
 
     impl Handle {
@@ -323,6 +326,7 @@ mod tests {
                 default: Arc::new(Mutex::new(default)),
                 events: Arc::new(Mutex::new(None)),
                 opens: Arc::new(AtomicUsize::new(0)),
+                refuse: Arc::new(Mutex::new(None)),
             }
         }
 
@@ -355,6 +359,9 @@ mod tests {
             events: &Sender<StreamEvent>,
         ) -> Result<(Feeder, Option<Device>)> {
             self.0.opens.fetch_add(1, Ordering::SeqCst);
+            if let Some(why) = self.0.refuse.lock().unwrap().clone() {
+                return Err(CaptureError::Device(why));
+            }
             let Some(device) = self.0.default.lock().unwrap().clone() else {
                 return Err(CaptureError::NoMicrophone);
             };
@@ -428,6 +435,35 @@ mod tests {
         assert!(closed[0].end.unwrap() >= closed[0].start);
         flowing(&rx);
         assert_eq!(sink.counters().reopens.load(Ordering::SeqCst), 1);
+        source.stop().unwrap();
+    }
+
+    #[test]
+    fn a_gap_that_goes_on_for_another_reason_records_both_and_logs_each_change_once() {
+        let (mut source, handle, sink, _rx) = started(Some(dev("USB mic")));
+        handle.set_default(None);
+        handle.send(StreamEvent::Fatal("device unplugged".into()));
+        until("the unplugged mic to be missed", || {
+            sink.counters().gaps().first().and_then(|g| g.last_reason.clone()).as_deref()
+                == Some("no microphone found")
+        });
+
+        *handle.refuse.lock().unwrap() = Some("microphone access denied".into());
+        handle.set_default(Some(dev("USB mic")));
+        until("the new reason", || {
+            sink.counters().gaps()[0].last_reason.as_deref() == Some("microphone access denied")
+        });
+        let gap = &sink.counters().gaps()[0];
+        assert_eq!(gap.reason, "device unplugged", "the first reason stays");
+        assert_eq!(gap.end, None);
+
+        // Dozens of retries ran, and the log holds one line per change.
+        let lines = sink.counters().take_retry_log();
+        assert_eq!(lines, vec!["no microphone found", "microphone access denied"], "{lines:?}");
+
+        *handle.refuse.lock().unwrap() = None;
+        until("the gap to close", || sink.counters().gaps()[0].end.is_some());
+        assert_eq!(sink.counters().gaps().len(), 1, "still one gap, so still one notice");
         source.stop().unwrap();
     }
 

@@ -72,13 +72,28 @@ pub struct DeviceGap {
     pub from_device: Option<String>,
     /// The device the source reopened on, once the gap is closed.
     pub to_device: Option<String>,
+    /// Why the gap opened.
     pub reason: String,
+    /// Why the latest reopen attempt failed, when that is not `reason`: a gap that began with an
+    /// unplug can go on because a permission was revoked.
+    pub last_reason: Option<String>,
+}
+
+/// A reopen failure with the same reason as the last one logged is logged again only after this.
+pub const RETRY_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Debug, Default)]
+struct RetryLog {
+    reason: Option<String>,
+    at: Option<Instant>,
+    lines: Vec<String>,
 }
 
 /// The gaps as `recording.json` records them: offsets in milliseconds from `t0`, a gap still open
 /// closed at `stop`, and no `to_device` for it (the device never came back).
 pub fn manifest_gaps(gaps: &[DeviceGap], t0: Instant, stop: Instant) -> Vec<MicGap> {
-    let ms = |at: Instant| at.saturating_duration_since(t0).as_millis() as u64;
+    // Nothing ends after `stop`: a gap that closed while the source was still stopping is cut there.
+    let ms = |at: Instant| at.min(stop).saturating_duration_since(t0).as_millis() as u64;
     gaps.iter()
         .map(|g| {
             let start_ms = ms(g.start);
@@ -88,6 +103,7 @@ pub fn manifest_gaps(gaps: &[DeviceGap], t0: Instant, stop: Instant) -> Vec<MicG
                 from_device: g.from_device.clone(),
                 to_device: g.to_device.clone(),
                 reason: g.reason.clone(),
+                last_reason: g.last_reason.clone(),
             }
         })
         .collect()
@@ -104,6 +120,7 @@ pub struct Counters {
     failed: AtomicBool,
     notes: Mutex<Vec<String>>,
     gaps: Mutex<Vec<DeviceGap>>,
+    retry_log: Mutex<RetryLog>,
 }
 
 impl Counters {
@@ -114,7 +131,40 @@ impl Counters {
         if gaps.last().is_some_and(|g| g.end.is_none()) {
             return;
         }
-        gaps.push(DeviceGap { start: at, end: None, from_device, to_device: None, reason: reason.into() });
+        gaps.push(DeviceGap {
+            start: at,
+            end: None,
+            from_device,
+            to_device: None,
+            reason: reason.into(),
+            last_reason: None,
+        });
+        let mut log = self.retry_log.lock().expect("capture retry log lock poisoned");
+        log.reason = None;
+        log.at = None;
+    }
+
+    /// A reopen attempt failed at `at`. The gap keeps the reason if it differs from the one it
+    /// opened with, and the failure is queued for the log when its reason is new or the same one
+    /// was last logged [`RETRY_LOG_EVERY`] ago. Nothing here is a notice: the gap has its two.
+    pub fn reopen_failed(&self, at: Instant, reason: impl Into<String>) {
+        let reason = reason.into();
+        if let Some(gap) = self.gaps.lock().expect("capture gaps lock poisoned").last_mut().filter(|g| g.end.is_none()) {
+            gap.last_reason = (gap.reason != reason).then(|| reason.clone());
+        }
+        let mut log = self.retry_log.lock().expect("capture retry log lock poisoned");
+        let due = log.reason.as_ref() != Some(&reason)
+            || log.at.is_none_or(|last| at.saturating_duration_since(last) >= RETRY_LOG_EVERY);
+        if due {
+            log.reason = Some(reason.clone());
+            log.at = Some(at);
+            log.lines.push(reason);
+        }
+    }
+
+    /// The reopen failures to log, oldest first; each is handed over once.
+    pub fn take_retry_log(&self) -> Vec<String> {
+        std::mem::take(&mut self.retry_log.lock().expect("capture retry log lock poisoned").lines)
     }
 
     /// Audio flows again as of `at`, from `to_device`. Does nothing when no gap is open.
@@ -294,8 +344,16 @@ mod tests {
                 from_device: Some("USB mic".into()),
                 to_device: Some("Built-in mic".into()),
                 reason: "unplugged".into(),
+                last_reason: None,
             },
-            DeviceGap { start: s(50), end: None, from_device: Some("Built-in mic".into()), to_device: None, reason: "failed".into() },
+            DeviceGap {
+                start: s(50),
+                end: None,
+                from_device: Some("Built-in mic".into()),
+                to_device: None,
+                reason: "failed".into(),
+                last_reason: Some("permission denied".into()),
+            },
         ];
         let out = manifest_gaps(&gaps, t0, s(60));
         assert_eq!(out.len(), 2);
@@ -304,6 +362,75 @@ mod tests {
         assert_eq!((out[1].start_ms, out[1].end_ms), (50_000, 60_000), "closed at the stop time");
         assert_eq!(out[1].to_device, None);
         assert_eq!(out[1].reason, "failed");
+        assert_eq!(out[0].last_reason, None);
+        assert_eq!(out[1].last_reason.as_deref(), Some("permission denied"));
+    }
+
+    #[test]
+    fn a_gap_that_closed_after_the_stop_time_ends_at_the_stop_time() {
+        use std::time::Duration;
+        let t0 = Instant::now();
+        let s = |secs: u64| t0 + Duration::from_secs(secs);
+        let gap = DeviceGap {
+            start: s(8),
+            end: Some(s(12)),
+            from_device: None,
+            to_device: Some("Headset".into()),
+            reason: "unplugged".into(),
+            last_reason: None,
+        };
+        let late = DeviceGap { start: s(11), end: Some(s(13)), ..gap.clone() };
+        let out = manifest_gaps(&[gap, late], t0, s(10));
+        assert_eq!((out[0].start_ms, out[0].end_ms), (8_000, 10_000), "cut at the stop");
+        assert_eq!((out[1].start_ms, out[1].end_ms), (10_000, 10_000), "one that began after it is empty, never inverted");
+    }
+
+    #[test]
+    fn a_gap_whose_reason_changes_keeps_both_reasons() {
+        let counters = Counters::default();
+        let t0 = Instant::now();
+        counters.open_gap(t0, Some("USB mic".into()), "device unplugged");
+        counters.reopen_failed(t0, "no microphone found");
+        counters.reopen_failed(t0, "permission denied");
+        let gap = &counters.gaps()[0];
+        assert_eq!(gap.reason, "device unplugged", "the first reason stays");
+        assert_eq!(gap.last_reason.as_deref(), Some("permission denied"), "the latest is kept beside it");
+        counters.reopen_failed(t0, "device unplugged");
+        assert_eq!(counters.gaps()[0].last_reason, None, "back to the first reason: nothing else to say");
+    }
+
+    #[test]
+    fn reopen_failures_are_logged_when_the_reason_changes_and_once_a_minute_otherwise() {
+        use std::time::Duration;
+        let counters = Counters::default();
+        let t0 = Instant::now();
+        counters.open_gap(t0, None, "device unplugged");
+        for n in 0..100 {
+            counters.reopen_failed(t0 + Duration::from_millis(n * 500), "no microphone found");
+        }
+        assert_eq!(counters.take_retry_log(), vec!["no microphone found"], "100 retries in 50 s: one line");
+        assert!(counters.take_retry_log().is_empty(), "handed over once");
+
+        counters.reopen_failed(t0 + Duration::from_secs(51), "permission denied");
+        counters.reopen_failed(t0 + Duration::from_secs(52), "permission denied");
+        assert_eq!(counters.take_retry_log(), vec!["permission denied"], "a new reason is logged at once");
+
+        counters.reopen_failed(t0 + Duration::from_secs(52) + RETRY_LOG_EVERY, "permission denied");
+        assert_eq!(counters.take_retry_log(), vec!["permission denied"], "the same reason again after a minute");
+        counters.reopen_failed(t0 + Duration::from_secs(53) + RETRY_LOG_EVERY, "no microphone found");
+        assert_eq!(counters.take_retry_log(), vec!["no microphone found"], "going back to an old reason is a change");
+    }
+
+    #[test]
+    fn a_new_gap_starts_its_retry_log_afresh() {
+        let counters = Counters::default();
+        let t0 = Instant::now();
+        counters.open_gap(t0, None, "first");
+        counters.reopen_failed(t0, "no microphone found");
+        counters.close_gap(t0, None);
+        counters.open_gap(t0, None, "second");
+        counters.reopen_failed(t0, "no microphone found");
+        assert_eq!(counters.take_retry_log(), vec!["no microphone found", "no microphone found"]);
     }
 
     #[test]

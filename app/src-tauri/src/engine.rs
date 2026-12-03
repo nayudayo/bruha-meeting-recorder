@@ -709,10 +709,19 @@ impl Engine {
         let Some(active) = self.active.as_mut() else {
             return;
         };
+        // Why each reopen attempt failed goes to the log, a line per new reason and not one per retry.
+        let id = active.manifest.client_recording_id;
+        for run in &active.tracks {
+            for why in run.counters.take_retry_log() {
+                self.log.warn(&format!("recording={id} {} could not be reopened: {why}", track_name(run.kind)));
+            }
+        }
         let Some(counters) = active.mic_counters() else {
             return;
         };
         let gaps = counters.gaps();
+        let reason_changed = gaps.last().map(|g| &g.last_reason) != active.manifest.mic_gaps.last().map(|g| &g.last_reason)
+            && !gaps.is_empty();
         let mut notes = Vec::new();
         for (i, gap) in gaps.iter().enumerate() {
             if i >= active.mic_lost_told {
@@ -726,14 +735,13 @@ impl Engine {
                 notes.push(Note::MicBack { device: gap.to_device.clone(), at });
             }
         }
-        if notes.is_empty() {
+        if notes.is_empty() && !reason_changed {
             return;
         }
         active.manifest.mic_gaps = capture::manifest_gaps(&gaps, active.t0, Instant::now());
         if let Err(e) = manifest::write_atomic(&active.manifest_path, &active.manifest) {
             self.log.error(&format!("manifest not updated: {e}"));
         }
-        let id = active.manifest.client_recording_id;
         for note in notes {
             self.log.warn(&format!("recording={id} {}", note.text()));
             self.notifier.notify(note);
@@ -1228,11 +1236,17 @@ mod tests {
     struct MicHandle {
         default: Arc<Mutex<Option<RecoverDevice>>>,
         events: Arc<Mutex<Option<capture::Sender<StreamEvent>>>>,
+        /// When set, opening the mic fails with this message.
+        refuse: Arc<Mutex<Option<String>>>,
     }
 
     impl MicHandle {
         fn new(name: &str) -> Self {
-            Self { default: Arc::new(Mutex::new(Some(mic_device(name)))), events: Arc::new(Mutex::new(None)) }
+            Self {
+                default: Arc::new(Mutex::new(Some(mic_device(name)))),
+                events: Arc::new(Mutex::new(None)),
+                refuse: Arc::new(Mutex::new(None)),
+            }
         }
 
         /// The default input from now on; `None` is no microphone at all.
@@ -1265,6 +1279,9 @@ mod tests {
             sink: &BlockSink,
             events: &capture::Sender<StreamEvent>,
         ) -> capture::Result<(ToneStream, Option<RecoverDevice>)> {
+            if let Some(why) = self.0.refuse.lock().unwrap().clone() {
+                return Err(CaptureError::Device(why));
+            }
             let Some(device) = self.0.default.lock().unwrap().clone() else {
                 return Err(CaptureError::NoMicrophone);
             };
@@ -1944,6 +1961,7 @@ mod tests {
         assert_eq!(gap.to_device.as_deref(), Some("Headset"));
         assert_eq!(gap.reason, "device unplugged");
         assert!(gap.end_ms >= gap.start_ms + 600, "{gap:?}");
+        assert!(gap.end_ms <= m.duration_ms + 25, "no gap ends after the recording: {gap:?} vs {}", m.duration_ms);
 
         let mic_pcm = decode_parts(&track_parts(&dir, &m, TrackKind::Mic));
         let meeting_pcm = decode_parts(&track_parts(&dir, &m, TrackKind::Meeting));
@@ -2045,6 +2063,35 @@ mod tests {
         assert_eq!(m.mic_gaps.len(), 2);
         assert_eq!(m.mic_gaps.iter().map(|g| g.reason.as_str()).collect::<Vec<_>>(), ["first", "second"]);
         assert_eq!(m.status, ManifestStatus::Complete);
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn a_gap_that_goes_on_for_another_reason_keeps_both_in_the_manifest_with_one_notice() {
+        let mic = MicHandle::new("USB mic");
+        let mut rig = rig_with(consented(), |f| f.mic = Some(mic.clone()));
+        rig.engine.manual_start();
+        tick_for(&mut rig, 300);
+        mic.plug(None);
+        mic.fail("device unplugged");
+        until_ticking(&mut rig, "the lost notice", |r| r.notes.all().contains(&Note::MicLost));
+
+        *mic.refuse.lock().unwrap() = Some("microphone access denied".into());
+        mic.plug(Some("USB mic"));
+        until_ticking(&mut rig, "the new reason in recording.json", |r| {
+            let live = read_manifest(&only_folder(&r.root));
+            live.mic_gaps.first().and_then(|g| g.last_reason.as_deref()) == Some("microphone access denied")
+        });
+        tick_for(&mut rig, 300);
+        assert_eq!(count(&rig, |n| *n == Note::MicLost), 1, "no notice for the new reason");
+        rig.engine.handle(Event::Stop);
+
+        let m = read_manifest(&only_folder(&rig.root));
+        assert_eq!(m.status, ManifestStatus::Complete);
+        assert_eq!(m.mic_gaps.len(), 1);
+        assert_eq!(m.mic_gaps[0].reason, "device unplugged");
+        assert_eq!(m.mic_gaps[0].last_reason.as_deref(), Some("microphone access denied"));
+        assert_eq!(m.mic_gaps[0].to_device, None);
         cleanup(&rig);
     }
 

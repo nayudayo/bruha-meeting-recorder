@@ -68,7 +68,11 @@ pub struct MicGap {
     pub from_device: Option<String>,
     /// The device the mic came back on. `None` when it never came back before Stop.
     pub to_device: Option<String>,
+    /// Why the gap opened.
     pub reason: String,
+    /// Why the latest attempt to reopen the mic failed, when that differs from `reason`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +202,7 @@ mod tests {
             from_device: Some("USB mic".into()),
             to_device: None,
             reason: "device unplugged".into(),
+            last_reason: None,
         }];
         let json = serde_json::to_string(&m).unwrap();
         assert!(
@@ -208,6 +213,11 @@ mod tests {
         );
         let back: RecordingManifest = serde_json::from_str(&json).unwrap();
         assert_eq!(back, m);
+
+        m.mic_gaps[0].last_reason = Some("permission denied".into());
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(json.contains(r#""reason":"device unplugged","last_reason":"permission denied""#), "{json}");
+        assert_eq!(serde_json::from_str::<RecordingManifest>(&json).unwrap(), m);
     }
 
     #[test]

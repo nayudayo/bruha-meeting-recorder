@@ -62,6 +62,21 @@ impl LinuxSystemSource {
 
 /// Asks the server for its default sink with a short-lived connection.
 fn default_sink_name() -> Result<String> {
+    server_defaults()?
+        .0
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| CaptureError::Device("PulseAudio reports no default output device".into()))
+}
+
+/// The PulseAudio server's default source (the input a new recording stream gets), `None` when the
+/// server cannot be reached. cpal's ALSA host calls the input "alsa:default" whatever the user
+/// picks, so the microphone worker asks the server to see a change of default input.
+pub(crate) fn default_source_name() -> Option<String> {
+    server_defaults().ok()?.1.filter(|n| !n.is_empty())
+}
+
+/// The server's default sink and default source, over a short-lived connection.
+fn server_defaults() -> Result<(Option<String>, Option<String>)> {
     let mut proplist = Proplist::new().ok_or_else(|| CaptureError::Device("PulseAudio proplist".into()))?;
     proplist
         .set_str(properties::APPLICATION_NAME, APP_NAME)
@@ -87,19 +102,21 @@ fn default_sink_name() -> Result<String> {
         }
     }
 
-    let answer = std::rc::Rc::new(std::cell::RefCell::new(None::<Option<String>>));
+    let answer = std::rc::Rc::new(std::cell::RefCell::new((None::<String>, None::<String>)));
     let slot = answer.clone();
     let operation = context.introspect().get_server_info(move |info| {
-        *slot.borrow_mut() = Some(info.default_sink_name.as_ref().map(|n| n.to_string()));
+        *slot.borrow_mut() = (
+            info.default_sink_name.as_ref().map(|n| n.to_string()),
+            info.default_source_name.as_ref().map(|n| n.to_string()),
+        );
     });
     while operation.get_state() == OperationState::Running {
         iterate(&mut mainloop)?;
     }
     context.disconnect();
 
-    let name = answer.borrow_mut().take().flatten();
-    name.filter(|n| !n.is_empty())
-        .ok_or_else(|| CaptureError::Device("PulseAudio reports no default output device".into()))
+    let defaults = answer.borrow().clone();
+    Ok(defaults)
 }
 
 fn iterate(mainloop: &mut Mainloop) -> Result<()> {

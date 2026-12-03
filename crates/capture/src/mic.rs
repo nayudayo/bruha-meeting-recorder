@@ -245,6 +245,21 @@ pub(crate) mod device {
         Some(Device { id, name })
     }
 
+    /// The device a stream on `endpoint` records from. On Linux cpal's ALSA host names the input
+    /// "alsa:default" whichever source the user picked in PulseAudio (or PipeWire), so the
+    /// microphone is identified by the sound server's default source when it can be read; a stream
+    /// already open stays on the source it started on, and this is how the worker sees the change.
+    fn identify(endpoint: Endpoint, device: &cpal::Device) -> Option<Device> {
+        #[cfg(all(feature = "system", target_os = "linux"))]
+        if endpoint == Endpoint::Microphone {
+            if let Some(source) = crate::linux::default_source_name() {
+                return Some(Device { id: format!("pulse:{source}"), name: source });
+            }
+        }
+        let _ = endpoint;
+        describe(device)
+    }
+
     impl Backend for CpalBackend {
         type Stream = Stream;
 
@@ -277,11 +292,11 @@ pub(crate) mod device {
             stream
                 .play()
                 .map_err(|e| CaptureError::Device(format!("{noun} could not start: {e}")))?;
-            Ok((stream, describe(&device)))
+            Ok((stream, identify(self.endpoint, &device)))
         }
 
         fn default_device(&mut self) -> Option<Device> {
-            self.endpoint.device().ok().and_then(|d| describe(&d))
+            self.endpoint.device().ok().and_then(|d| identify(self.endpoint, &d))
         }
     }
 
@@ -442,6 +457,42 @@ mod tests {
     #[test]
     fn an_unsupported_rate_is_a_resample_error_not_a_panic() {
         assert!(matches!(To48k::new(0), Err(CaptureError::Resample(_))));
+    }
+
+    /// cpal's ALSA host calls the input "alsa:default" whichever PulseAudio source is the default
+    /// (observed 2026-12-04 in the `--audio` container), so only the sound server's own default
+    /// source shows the user's switch. Run with
+    /// `scripts/docker-run.sh --audio -- cargo test -p capture --features mic,system -- --ignored pulse_default`.
+    #[cfg(all(feature = "mic", feature = "system", target_os = "linux"))]
+    #[test]
+    #[ignore = "needs the PulseAudio test server that scripts/docker-run.sh --audio starts"]
+    fn pulse_default_source_switch_is_noticed_and_the_mic_reopens_on_it() {
+        use crate::{AudioSource, BlockSink};
+
+        let pactl = |args: &[&str]| {
+            let out = std::process::Command::new("pactl").args(args).output().expect("pactl runs");
+            assert!(out.status.success(), "pactl {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        pactl(&["load-module", "module-null-sink", "sink_name=second"]);
+        pactl(&["set-default-source", "rec_test.monitor"]);
+
+        let (sink, rx) = BlockSink::bounded(1000);
+        let mut mic = MicSource::default_device().expect("a default input in the test server");
+        mic.start(sink.clone()).expect("the mic opens");
+        rx.recv_timeout(Duration::from_secs(5)).expect("audio flows from the first source");
+
+        pactl(&["set-default-source", "second.monitor"]);
+        let limit = Instant::now() + Duration::from_secs(20);
+        while sink.counters().gaps().first().is_none_or(|g| g.end.is_none()) {
+            assert!(Instant::now() < limit, "the poll never noticed the new default: {:?}", sink.counters().gaps());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let gap = sink.counters().gaps().remove(0);
+        assert_eq!(gap.from_device.as_deref(), Some("rec_test.monitor"));
+        assert_eq!(gap.to_device.as_deref(), Some("second.monitor"));
+        while rx.try_recv().is_ok() {}
+        rx.recv_timeout(Duration::from_secs(5)).expect("audio flows from the new source");
+        mic.stop().unwrap();
     }
 
     #[test]
