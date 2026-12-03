@@ -168,7 +168,7 @@ Speed labels show measured real-time factors only. Until a Mac and Windows measu
 | # | Task | Status | Commit | Date |
 |---|------|--------|--------|------|
 | 1 | Always mix after Stop; local library index | done | c1a4cd3 | 2026-12-03 |
-| 2 | Transcription crate (whisper-rs) and CLI | pending | — | — |
+| 2 | Transcription crate (whisper-rs) and CLI | done | 754e6e5 | 2026-12-03 |
 | 3 | Model catalogue and downloader | pending | — | — |
 | 4 | Live transcription pipeline | pending | — | — |
 | 5 | bruhaOS: migration 0035, transcript kind, append endpoint | done (0035 applied to the shared local DB only; prod apply is the hub's, before deploy) | bruhaOS 1869708 | 2026-12-03 |
