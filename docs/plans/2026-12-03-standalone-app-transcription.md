@@ -26,7 +26,7 @@ plan_type: full
   - `app/src-tauri/{tauri.conf.json, capabilities/*.json, Cargo.toml}`
   - `app/{index.html, main.html (new)}`, `app/src/*` (new views)
   - `extension/{manifest.json, package.json, vite.config.ts}`
-  - `scripts/{build-store-extension.mjs (new), build-host.mjs}`
+  - `scripts/{build-store-extension.mjs (new), build-host.mjs, fetch-test-models.mjs (new, Task 2: fetches and SHA256-checks the test models)}`
   - `crates/native-host/src/install.rs`
   - `store/` (new: listing text, privacy policy, justifications, assets)
   - `e2e/*`, `.github/workflows/build.yml`, `docker/linux-build.Dockerfile`, `README.md`, `DESIGN.md`, this plan
