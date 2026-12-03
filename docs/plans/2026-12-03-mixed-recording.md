@@ -43,7 +43,7 @@ plan_type: full
 |---|------|--------|--------|------|
 | 1 | Mixer in recorder-core | done | 3a73caf | 2026-12-03 |
 | 2 | Upload set, fallback, recovery, CLI and default address | pending | — | — |
-| 3 | bruhaOS: migration 0034, `mixed` kind, single Download | pending | — | — |
+| 3 | bruhaOS: migration 0034, `mixed` kind, single Download | done (0034 applied to the shared local DB only; prod apply is the hub's, before deploy) | bruhaOS be68c33 (53bbee5 + subtitle) | 2026-12-03 |
 | 4 | e2e on the new set, CI and installers | pending | — | — |
 
 ## Task 1: Mixer in recorder-core
