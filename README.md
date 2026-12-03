@@ -264,7 +264,7 @@ The test reads the keys from that file, so nothing is sourced into your shell. I
 
 Nothing here uploads anything. The package and the listing are ready, and publishing is Nayu's step.
 
-**Build the package.** `node scripts/build-store-extension.mjs` builds `extension/dist`, checks it, and writes `store/bruha-recorder-extension-0.1.0.zip` (the version comes from the manifest; the zip is git-ignored, so build it when you need it). The zip holds `manifest.json`, `background.js`, `content.js` and four icons in `icons/`. The script stops if anything else is in `dist`, if a script points at a source map or holds a private key, or if the manifest's permissions differ from `extension/manifest.json`. The store manifest is the dev manifest without `key`: the store assigns its own extension ID and refuses a pinned key.
+**Build the package.** `node scripts/build-store-extension.mjs` builds `extension/dist`, checks it, and writes `store/bruha-recorder-extension-0.1.0.zip` (the version comes from the manifest; the zip is git-ignored, so build it when you need it). The zip holds `manifest.json`, `background.js`, `content.js` and four icons in `icons/`. The script stops if anything else is in `dist`, if a script points at a source map or holds a private key, or if the built manifest differs from `extension/manifest.json` in anything but `key`. The store manifest is the dev manifest without `key`: the store assigns its own extension ID and refuses a pinned key.
 
 **What's in `store/`.**
 - `listing.md`: name, summary, description, single purpose, category and where each image goes.

@@ -4,13 +4,14 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { crc32, deflateRawSync } from "node:zlib";
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const DEV_MANIFEST_PATH = resolve(here, "../../extension/manifest.json");
 
 /** The only files the store package may hold. A new file needs a conscious entry here. */
-const ALLOWED_FILE =
+export const ALLOWED_FILE =
   /^(manifest\.json|background\.js|content\.js|icons\/icon-(16|32|48|128)\.png)$/;
 const REQUIRED_FILES = [
   "manifest.json",
@@ -28,25 +29,16 @@ export function storeManifest(devManifest) {
   return rest;
 }
 
-function sameList(a, b) {
-  return (
-    JSON.stringify([...(a ?? [])].sort()) ===
-    JSON.stringify([...(b ?? [])].sort())
-  );
-}
-
-function contentMatches(manifest) {
-  return (manifest.content_scripts ?? []).flatMap((s) => s.matches ?? []);
-}
-
-function assertSamePermissions(built, dev) {
-  if (
-    !sameList(built.permissions, dev.permissions) ||
-    !sameList(built.host_permissions, dev.host_permissions) ||
-    !sameList(contentMatches(built), contentMatches(dev))
-  ) {
+/** The built manifest must equal the source manifest in every field except `key`. */
+function assertSameManifest(built, dev) {
+  const a = storeManifest(built);
+  const b = storeManifest(dev);
+  const differing = [...new Set([...Object.keys(a), ...Object.keys(b)])]
+    .filter((field) => !isDeepStrictEqual(a[field], b[field]))
+    .sort();
+  if (differing.length > 0) {
     throw new Error(
-      "the built manifest's permissions, host_permissions or content script matches differ from extension/manifest.json",
+      `the built manifest differs from extension/manifest.json (apart from key) in: ${differing.join(", ")}`,
     );
   }
 }
@@ -61,8 +53,8 @@ function walk(dir) {
 /**
  * Reads `distDir` and returns `{ name, data }` entries for the store zip, manifest rewritten
  * without `key`. Throws when anything outside the allow-list is present, a script carries a source
- * map link or a private key, a required file is missing, or the manifest's permissions differ from
- * the dev manifest.
+ * map link or a private key, a required file is missing, or the built manifest differs from the dev
+ * manifest in any field other than `key`.
  */
 export function collectDistFiles(distDir, devManifestPath = DEV_MANIFEST_PATH) {
   const names = walk(distDir).map((path) =>
@@ -97,7 +89,7 @@ export function collectDistFiles(distDir, devManifestPath = DEV_MANIFEST_PATH) {
   const manifestEntry = files.find((f) => f.name === "manifest.json");
   const built = JSON.parse(manifestEntry.data.toString("utf8"));
   const dev = JSON.parse(readFileSync(devManifestPath, "utf8"));
-  assertSamePermissions(built, dev);
+  assertSameManifest(built, dev);
   manifestEntry.data = Buffer.from(
     `${JSON.stringify(storeManifest(built), null, 2)}\n`,
   );

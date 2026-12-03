@@ -10,6 +10,7 @@ import { join, resolve } from "node:path";
 import { inflateRawSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  ALLOWED_FILE,
   buildStoreZip,
   collectDistFiles,
   storeExtensionId,
@@ -167,7 +168,46 @@ describe("collectDistFiles", () => {
         permissions: ["nativeMessaging", "tabs", "cookies"],
       }),
     });
-    expect(() => collectDistFiles(dist)).toThrow(/permissions/);
+    expect(() => collectDistFiles(dist)).toThrow(/in: permissions/);
+  });
+
+  it("refuses an added content_security_policy", () => {
+    writeDist({
+      ...goodDist(),
+      "manifest.json": JSON.stringify({
+        ...devManifest,
+        content_security_policy: {
+          extension_pages: "script-src 'self' https://cdn.example.com",
+        },
+      }),
+    });
+    expect(() => collectDistFiles(dist)).toThrow(/in: content_security_policy/);
+  });
+
+  it("refuses a changed content script file", () => {
+    writeDist({
+      ...goodDist(),
+      "manifest.json": JSON.stringify({
+        ...devManifest,
+        content_scripts: [
+          {
+            matches: ["https://meet.google.com/*"],
+            js: ["other.js"],
+            run_at: "document_idle",
+          },
+        ],
+      }),
+    });
+    expect(() => collectDistFiles(dist)).toThrow(/in: content_scripts/);
+  });
+
+  it("accepts a manifest equal to the source apart from key", () => {
+    const { key: _key, ...withoutKey } = devManifest;
+    writeDist({
+      ...goodDist(),
+      "manifest.json": JSON.stringify(withoutKey),
+    });
+    expect(() => collectDistFiles(dist)).not.toThrow();
   });
 });
 
@@ -177,6 +217,7 @@ describe("buildStoreZip", () => {
     const files = collectDistFiles(dist);
     const zip = readZip(buildStoreZip(files));
     expect([...zip.keys()].sort()).toEqual(files.map((f) => f.name).sort());
+    for (const name of zip.keys()) expect(name).toMatch(ALLOWED_FILE);
     for (const file of files) {
       expect(zip.get(file.name)?.equals(Buffer.from(file.data))).toBe(true);
     }

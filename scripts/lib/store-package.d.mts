@@ -4,6 +4,7 @@ export interface PackageFile {
 }
 
 export const DEV_MANIFEST_PATH: string;
+export const ALLOWED_FILE: RegExp;
 export function storeManifest(
   devManifest: Record<string, unknown>,
 ): Record<string, unknown>;
