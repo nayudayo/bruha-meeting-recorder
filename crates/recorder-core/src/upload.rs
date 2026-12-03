@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::manifest::{self, ManifestStatus, MixedEntry, RecordingManifest, Source};
+use crate::manifest::{self, MixedEntry, RecordingManifest, Source};
 use crate::mix::{self, MixError, MixOutcome};
 use crate::naming::{TrackKind, manifest_file};
 use crate::sidecar::{jsonl_file, vtt_file};
@@ -458,8 +458,10 @@ fn prepare_audio(
 /// mix is reused, so the upload that follows never mixes again. Returns the manifest as it now
 /// stands (its `mixed` list is empty when the mix failed, with [`UploadEvent::MixFailed`] emitted).
 ///
-/// A recording still in progress (status `Recording`, or no end time) is returned unchanged and
-/// never mixed. A manifest that cannot be read is an error.
+/// Whether a recording is live is not decided here, and neither the manifest's status nor its end
+/// time says so (a crash leaves both unfinished): a caller that could be looking at a recording in
+/// progress must check that first, as [`crate::library::ensure_mixed`] does. A manifest that
+/// cannot be read is an error.
 pub fn mix_recording(
     manifest_path: &Path,
     emit: &mut dyn FnMut(UploadEvent),
@@ -473,9 +475,6 @@ fn mix_recording_with(
     emit: &mut dyn FnMut(UploadEvent),
 ) -> Result<RecordingManifest> {
     let manifest = read_manifest(manifest_path)?;
-    if manifest.status == ManifestStatus::Recording || manifest.ended_at.is_none() {
-        return Ok(manifest);
-    }
     let id = manifest.client_recording_id;
     Ok(prepare_audio(manifest_path, manifest, id, mixer, emit))
 }
@@ -1951,18 +1950,15 @@ mod tests {
         }
 
         #[test]
-        fn a_recording_still_in_progress_is_never_mixed() {
+        fn a_crashed_recording_with_no_end_time_is_mixed_like_any_other() {
             let f = folder();
-            let mut live = f.manifest.clone();
-            live.status = ManifestStatus::Recording;
-            live.ended_at = None;
-            write_atomic(&f.manifest_path, &live).unwrap();
-            let never: &Mixer<'_> = &|_: &[PathBuf], _: &[PathBuf], _: &Path, _: &str| -> std::result::Result<MixOutcome, MixError> {
-                panic!("a live recording must not be mixed")
-            };
-            let out = mix_recording_with(&f.manifest_path, never, &mut |_| panic!("no event")).unwrap();
-            assert!(out.mixed.is_empty());
-            assert!(!f.dir.join(naming::mixed_file(BASE, 1)).exists());
+            let mut crashed = f.manifest.clone();
+            crashed.status = ManifestStatus::Recording;
+            crashed.ended_at = None;
+            write_atomic(&f.manifest_path, &crashed).unwrap();
+            let out = mix_recording_with(&f.manifest_path, &real_mix, &mut |_| {}).unwrap();
+            assert_eq!(out.mixed.len(), 1);
+            assert!(complete_parts(&f.dir, BASE).is_some());
         }
 
         #[test]

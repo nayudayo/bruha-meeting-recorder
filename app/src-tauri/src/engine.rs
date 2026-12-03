@@ -469,6 +469,12 @@ impl Engine {
         &self.state
     }
 
+    /// The folder the engine is recording into right now, nothing when no recording runs. A
+    /// recording stopped by `stop_and_save` is no longer active once the lock is free again.
+    pub fn recording_folder(&self) -> Option<PathBuf> {
+        self.active.as_ref().and_then(|a| a.manifest_path.parent().map(Path::to_path_buf))
+    }
+
     pub fn set_upload(&mut self, upload: Option<UploadProgress>) {
         self.upload = upload;
     }
@@ -1210,6 +1216,18 @@ mod tests {
         assert!((300..=2000).contains(&m.duration_ms), "{}", m.duration_ms);
         assert_eq!(rig.stopped.lock().unwrap().len(), 1);
         assert!(rig.notes.all().contains(&Note::Started));
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn the_recording_folder_is_the_live_folder_while_recording_and_nothing_before_or_after() {
+        let mut rig = rig();
+        assert_eq!(rig.engine.recording_folder(), None);
+        rig.engine.manual_start();
+        let live = rig.engine.recording_folder().expect("a live folder");
+        assert_eq!(live, only_folder(&rig.root));
+        rig.engine.handle(Event::Stop);
+        assert_eq!(rig.engine.recording_folder(), None);
         cleanup(&rig);
     }
 

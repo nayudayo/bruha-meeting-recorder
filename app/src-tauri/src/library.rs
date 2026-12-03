@@ -28,8 +28,9 @@ pub fn reveal_path(root: &Path, folder: &Path) -> Result<PathBuf, String> {
 }
 
 /// Makes the mixed file for an older recording (or finds the one it has) and returns its parts.
-pub fn mix(root: &Path, folder: &Path, log: &Logger) -> Result<Vec<PathBuf>, String> {
-    library::ensure_mixed(root, folder, &mut |event| match event {
+/// `live` is the folder the engine is recording into, which is refused.
+pub fn mix(root: &Path, folder: &Path, live: Option<&Path>, log: &Logger) -> Result<Vec<PathBuf>, String> {
+    library::ensure_mixed(root, folder, live, &mut |event| match event {
         UploadEvent::Mixing(id) => log.info(&format!("mixing the two tracks of recording {id}")),
         UploadEvent::MixFailed { recording, error } => {
             log.error(&format!("mix_failed recording={recording} reason={error}"));
@@ -65,11 +66,11 @@ pub(crate) fn library_reveal(shared: State<'_, SharedState>, folder: PathBuf) ->
 /// the tray waits for it. The app lock is not held.
 #[tauri::command]
 pub(crate) async fn ensure_mixed(shared: State<'_, SharedState>, folder: PathBuf) -> Result<Vec<PathBuf>, String> {
-    let (root, log) = {
+    let (root, log, live) = {
         let guard = lock(&shared);
-        (guard.recordings_dir.clone(), guard.engine.log().clone())
+        (guard.recordings_dir.clone(), guard.engine.log().clone(), guard.engine.recording_folder())
     };
-    tauri::async_runtime::spawn_blocking(move || mix(&root, &folder, &log))
+    tauri::async_runtime::spawn_blocking(move || mix(&root, &folder, live.as_deref(), &log))
         .await
         .map_err(|e| format!("The mix stopped: {e}"))?
 }
@@ -180,14 +181,14 @@ mod tests {
     fn mixing_an_older_recording_makes_the_mix_and_refuses_a_folder_outside_the_library() {
         let root = root();
         let (dir, _) = recording(&root);
-        let parts = mix(&root.0, &dir, &Logger::default()).unwrap();
+        let parts = mix(&root.0, &dir, None, &Logger::default()).unwrap();
         assert_eq!(parts.len(), 1);
         assert!(parts[0].exists());
         assert!(recorder_core::mix::complete_parts(&dir, BASE).is_some());
 
         let outside = self::root();
         let (elsewhere, _) = recording(&outside);
-        assert!(mix(&root.0, &elsewhere, &Logger::default()).is_err());
+        assert!(mix(&root.0, &elsewhere, None, &Logger::default()).is_err());
         assert!(recorder_core::mix::complete_parts(&elsewhere, BASE).is_none(), "nothing written outside");
     }
 }

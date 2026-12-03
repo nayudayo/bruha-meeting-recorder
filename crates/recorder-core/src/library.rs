@@ -150,7 +150,8 @@ fn entry_for(dir: &Path, queue: &UploadQueue) -> Option<LibraryEntry> {
 }
 
 /// Every recording folder under `root`, newest first. A folder with no readable
-/// `recording.json` is left out. `queue` is only read.
+/// `recording.json` is left out, and so is a link (it would list a folder that
+/// [`resolve_folder`] later refuses). `queue` is only read.
 pub fn scan(root: &Path, queue: &UploadQueue) -> Vec<LibraryEntry> {
     let Ok(listing) = fs::read_dir(root) else {
         return Vec::new();
@@ -158,7 +159,7 @@ pub fn scan(root: &Path, queue: &UploadQueue) -> Vec<LibraryEntry> {
     let mut entries: Vec<LibraryEntry> = listing
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_dir())
+        .filter(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()))
         .filter_map(|dir| entry_for(&dir, queue))
         .collect();
     let started = |e: &LibraryEntry| DateTime::<FixedOffset>::parse_from_rfc3339(&e.started_at).ok();
@@ -183,23 +184,29 @@ pub fn resolve_folder(root: &Path, folder: &Path) -> Result<PathBuf, LibraryErro
 /// The mixed file of a recording that has none yet, made now, and its parts. A recording that
 /// already has a complete mix is not mixed again. Runs under the folder lock shared with the
 /// upload worker, so it can run at the same time as an upload of the same recording.
+///
+/// `live` is the folder the app is recording into right now, if any. That folder is refused with
+/// [`LibraryError::StillRecording`]; nothing else is judged live. A manifest left unfinished by a
+/// crash (no end time, status `Recording`) in any other folder is an interrupted recording and is
+/// mixed like the rest.
 pub fn ensure_mixed(
     root: &Path,
     folder: &Path,
+    live: Option<&Path>,
     emit: &mut dyn FnMut(UploadEvent),
 ) -> Result<Vec<PathBuf>, LibraryError> {
     let dir = resolve_folder(root, folder)?;
+    if live.is_some_and(|live| fs::canonicalize(live).unwrap_or_else(|_| live.to_path_buf()) == dir) {
+        return Err(LibraryError::StillRecording);
+    }
     let manifest_path = find_manifest(&dir).ok_or_else(|| LibraryError::NoRecording(dir.clone()))?;
     let mut failure = None;
-    let manifest = upload::mix_recording(&manifest_path, &mut |event| {
+    upload::mix_recording(&manifest_path, &mut |event| {
         if let UploadEvent::MixFailed { error, .. } = &event {
             failure = Some(error.clone());
         }
         emit(event);
     })?;
-    if manifest.status == ManifestStatus::Recording || manifest.ended_at.is_none() {
-        return Err(LibraryError::StillRecording);
-    }
     mix::complete_parts(&dir, &base_of(&manifest_path))
         .ok_or_else(|| LibraryError::MixFailed(failure.unwrap_or_else(|| "no mix was produced".into())))
 }
@@ -476,13 +483,13 @@ mod tests {
         let root = Root::new();
         let (dir, base) = real(&root, "older", ManifestStatus::Complete);
         let mut events = Vec::new();
-        let parts = ensure_mixed(&root.0, &dir, &mut |e| events.push(e)).unwrap();
+        let parts = ensure_mixed(&root.0, &dir, None, &mut |e| events.push(e)).unwrap();
         assert_eq!(parts, vec![fs::canonicalize(&dir).unwrap().join(naming::mixed_file(&base, 1))]);
         assert!(events.iter().any(|e| matches!(e, UploadEvent::Mixing(_))));
         assert_eq!(scan(&root.0, &empty_queue())[0].mixed.as_ref().map(Vec::len), Some(1));
 
         let mut again = Vec::new();
-        let same = ensure_mixed(&root.0, &dir, &mut |e| again.push(e)).unwrap();
+        let same = ensure_mixed(&root.0, &dir, None, &mut |e| again.push(e)).unwrap();
         assert_eq!(same, parts);
         assert!(again.is_empty(), "no second mix: {again:?}");
     }
@@ -492,7 +499,7 @@ mod tests {
         let root = Root::new();
         let (dir, _) = fake(&root, "broken", "2026-12-01T14:30:05+08:00", ManifestStatus::Complete);
         let mut failed = 0;
-        let err = ensure_mixed(&root.0, &dir, &mut |e| {
+        let err = ensure_mixed(&root.0, &dir, None, &mut |e| {
             if matches!(e, UploadEvent::MixFailed { .. }) {
                 failed += 1;
             }
@@ -503,16 +510,36 @@ mod tests {
     }
 
     #[test]
-    fn ensure_mixed_refuses_a_recording_in_progress_and_a_folder_outside_the_library() {
+    fn ensure_mixed_refuses_the_folder_the_app_is_recording_into_and_one_outside_the_library() {
         let root = Root::new();
         let (live, base) = real(&root, "live", ManifestStatus::Recording);
-        assert!(matches!(ensure_mixed(&root.0, &live, &mut |_| {}), Err(LibraryError::StillRecording)));
+        let live_path = Some(live.as_path());
+        let mut events = Vec::new();
+        assert!(matches!(
+            ensure_mixed(&root.0, &live, live_path, &mut |e| events.push(e)),
+            Err(LibraryError::StillRecording)
+        ));
+        assert!(events.is_empty());
         assert!(!live.join(naming::mixed_file(&base, 1)).exists());
+        // The same folder reached by a dotted path is still the live one.
+        let dotted = live.join("..").join("live");
+        assert!(matches!(ensure_mixed(&root.0, &dotted, live_path, &mut |_| {}), Err(LibraryError::StillRecording)));
 
         let outside = Root::new();
         let (elsewhere, _) = real(&outside, "other", ManifestStatus::Complete);
-        assert!(matches!(ensure_mixed(&root.0, &elsewhere, &mut |_| {}), Err(LibraryError::NotInLibrary(_))));
+        assert!(matches!(ensure_mixed(&root.0, &elsewhere, None, &mut |_| {}), Err(LibraryError::NotInLibrary(_))));
         assert!(!elsewhere.join(naming::mixed_marker_file("other base")).exists());
+    }
+
+    #[test]
+    fn a_crashed_folder_with_no_end_time_is_mixed_when_it_is_not_the_live_one() {
+        let root = Root::new();
+        let (crashed, base) = real(&root, "crashed", ManifestStatus::Recording);
+        let (other, _) = real(&root, "current", ManifestStatus::Recording);
+        let parts = ensure_mixed(&root.0, &crashed, Some(&other), &mut |_| {}).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert!(mix::complete_parts(&crashed, &base).is_some());
+        assert!(mix::complete_parts(&other, "current base").is_none(), "the live folder was not touched");
     }
 
     #[test]
@@ -520,6 +547,21 @@ mod tests {
         let root = Root::new();
         let dir = root.0.join("bare");
         fs::create_dir_all(&dir).unwrap();
-        assert!(matches!(ensure_mixed(&root.0, &dir, &mut |_| {}), Err(LibraryError::NoRecording(_))));
+        assert!(matches!(ensure_mixed(&root.0, &dir, None, &mut |_| {}), Err(LibraryError::NoRecording(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_scan_skips_a_link_even_when_it_leads_to_a_real_recording_folder() {
+        let root = Root::new();
+        let outside = Root::new();
+        fake(&outside, "elsewhere", "2026-12-01T14:30:05+08:00", ManifestStatus::Complete);
+        fake(&root, "mine", "2026-12-01T14:30:05+08:00", ManifestStatus::Complete);
+        std::os::unix::fs::symlink(outside.0.join("elsewhere"), root.0.join("sneaky")).unwrap();
+        let folders: Vec<String> = scan(&root.0, &empty_queue())
+            .iter()
+            .map(|e| e.folder.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(folders, ["mine"]);
     }
 }
