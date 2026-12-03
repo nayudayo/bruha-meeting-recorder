@@ -57,6 +57,14 @@ pub fn track_file(base: &str, kind: TrackKind, part: u32) -> String {
     }
 }
 
+pub fn mixed_file(base: &str, part: u32) -> String {
+    if part <= 1 {
+        format!("{base} - recording.ogg")
+    } else {
+        format!("{base} - recording part {part}.ogg")
+    }
+}
+
 pub fn manifest_file(base: &str) -> String {
     format!("{base} - recording.json")
 }
@@ -155,6 +163,12 @@ mod tests {
             track_file(base, TrackKind::Mic, 2),
             "2026-12-01 14.30 Weekly sync - mic part 2.ogg"
         );
+    }
+
+    #[test]
+    fn mixed_file_names_follow_part_rule() {
+        assert_eq!(mixed_file("A", 1), "A - recording.ogg");
+        assert_eq!(mixed_file("A", 2), "A - recording part 2.ogg");
     }
 
     #[test]

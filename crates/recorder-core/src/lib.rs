@@ -3,6 +3,7 @@ pub mod encoder;
 pub mod liveness;
 pub mod manifest;
 pub mod messages;
+pub mod mix;
 pub mod naming;
 pub mod sidecar;
 pub mod state;
