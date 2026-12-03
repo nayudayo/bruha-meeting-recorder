@@ -13,6 +13,12 @@ permissions:
 env:
   RUST_VERSION: "1.100.1"
   CARGO_TERM_COLOR: always
+  # whisper.cpp (inside the transcribe crate) compiles for the CPU it is built on unless told not
+  # to. The cached build of one runner then dies with STATUS_ILLEGAL_INSTRUCTION on another runner
+  # with an older CPU (run 47126015941, windows-latest). Portable code also keeps the installers
+  # from crashing on a user's older machine. The rust-cache `key` below is bumped with this so an
+  # old native build is not restored.
+  GGML_NATIVE: "OFF"
 
 jobs:
   test:
@@ -42,6 +48,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends libpulse-dev libasound2-dev pkg-config cmake ffmpeg clang libclang-dev
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ggml-portable
 
       # The capture features turn on the real backend for each OS: PulseAudio on Linux, the Core
       # Audio process tap on macOS, WASAPI loopback on Windows. No runner has an audio device, so
@@ -115,6 +123,8 @@ jobs:
         run: npm install --global pnpm@10
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ggml-portable
 
       - name: Install JavaScript dependencies
         run: pnpm install --frozen-lockfile
