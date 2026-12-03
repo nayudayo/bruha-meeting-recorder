@@ -1,11 +1,16 @@
 //! The app's side of the upload worker. The worker itself (the queue, the retries, every HTTP call)
 //! is in `recorder-core::upload`; this file runs it on a thread every few seconds and turns what
 //! it reports into the tray lines, notifications and usage counters. It holds no HTTP code.
+//!
+//! The same file also runs the post-Stop mix ([`spawn_mixer`]): every saved or recovered recording
+//! gets its mixed file whether or not upload is on, on a thread of its own so neither the engine
+//! lock nor the tray waits for it.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Local};
@@ -29,16 +34,21 @@ const DROPPED_NOTICE: Duration = Duration::from_secs(3600);
 /// The key is read from the credential store at most this often while uploads wait.
 const KEY_RECHECK: Duration = Duration::from_secs(60);
 
+/// The recordings whose failed mix was already announced this run. The post-Stop mixer and the
+/// upload worker share one, so a mix that fails in both shows one notice, not two.
+pub type MixNotices = Arc<Mutex<HashSet<Uuid>>>;
+
 /// Logs what happened while a recording's audio was prepared. A failed mix shows one notice per
-/// recording (`noted` remembers which), however many times the upload is tried again.
-fn on_upload_event(env: &dyn UploadEnv, noted: &mut HashSet<Uuid>, event: UploadEvent) {
+/// recording (`noted` remembers which), however many times the mix or the upload is tried again.
+fn on_upload_event(env: &dyn UploadEnv, noted: &MixNotices, event: UploadEvent) {
     let log = env.log();
     match event {
         UploadEvent::Mixing(id) => log.info(&format!("mixing the two tracks of recording {id}")),
         UploadEvent::MixFailed { recording, error } => {
             log.error(&format!("mix_failed recording={recording} reason={error}"));
             env.count("mix_failures", 1);
-            if noted.insert(recording) {
+            let first = noted.lock().unwrap_or_else(|e| e.into_inner()).insert(recording);
+            if first {
                 env.notify(Note::MixFailed);
             }
         }
@@ -122,7 +132,7 @@ pub struct Uploader {
     /// Recordings whose failure was already announced this run.
     announced: HashSet<Uuid>,
     /// Recordings whose failed mix was already announced this run.
-    mix_noted: HashSet<Uuid>,
+    mix_noted: MixNotices,
     key_cache: Option<(Option<String>, SystemTime)>,
     /// The last key read failed (a locked or damaged credential store), as opposed to no key.
     key_unreadable: bool,
@@ -142,12 +152,18 @@ impl Uploader {
             client,
             titles: HashMap::new(),
             announced: HashSet::new(),
-            mix_noted: HashSet::new(),
+            mix_noted: MixNotices::default(),
             key_cache: None,
             key_unreadable: false,
             dropped: None,
             save_failed: None,
         }
+    }
+
+    /// Shares the failed-mix notices with the post-Stop mixer ([`spawn_mixer`]).
+    pub fn with_mix_notices(mut self, notices: MixNotices) -> Self {
+        self.mix_noted = notices;
+        self
     }
 
     pub fn queue(&self) -> &UploadQueue {
@@ -286,7 +302,7 @@ impl Uploader {
             let title = current.as_ref().map(|item| self.title(item)).unwrap_or_default();
             let bytes = std::cell::Cell::new(0u64);
             // The mix runs here, on the worker's own thread: the app lock is never held for it.
-            let noted = &mut self.mix_noted;
+            let noted = &self.mix_noted;
             let outcome = upload::run_once_observed(
                 &mut self.queue,
                 &self.client,
@@ -393,10 +409,30 @@ pub fn spawn(env: Arc<dyn UploadEnv>, mut uploader: Uploader, wake: Receiver<Wak
     });
 }
 
+/// Mixes one saved or recovered recording's tracks, upload on or off. A finished mix is reused, so
+/// whichever of this and the upload worker gets to a recording first does the one mix. A failed
+/// mix is logged, counted and announced once; the two tracks stay, and the Library offers the mix
+/// again when the user plays or transcribes the recording.
+pub fn mix_saved(env: &dyn UploadEnv, noted: &MixNotices, manifest_path: &Path) {
+    let result = upload::mix_recording(manifest_path, &mut |event| on_upload_event(env, noted, event));
+    if let Err(e) = result {
+        env.log().error(&format!("mix_failed manifest={} reason={e}", manifest_path.display()));
+        env.count("mix_failures", 1);
+    }
+}
+
+/// Runs the post-Stop mix for each recording sent on `saved`, one after another, until the sender
+/// side is gone. Never touches the app lock beyond what [`UploadEnv`] does for a counter.
+pub fn spawn_mixer(env: Arc<dyn UploadEnv>, noted: MixNotices, saved: Receiver<PathBuf>) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        for manifest_path in saved {
+            mix_saved(env.as_ref(), &noted, &manifest_path);
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use recorder_core::encoder::{EncoderOpts, PartRoller};
     use recorder_core::manifest::{ManifestStatus, SCHEMA_VERSION, Source, SpeakerSource, TrackEntry};
     use recorder_core::naming::TrackKind;
@@ -712,6 +748,90 @@ mod tests {
         // The retry tries the mix again, but the notice does not come back.
         u.tick(&env, at);
         assert_eq!(env.notes.lock().unwrap().iter().filter(|n| **n == Note::MixFailed).count(), 1);
+    }
+
+    const SYNC_BASE: &str = "2026-12-01 14.30 Weekly sync";
+
+    fn mixed_part(rec: &Saved) -> PathBuf {
+        rec.dir.join(recorder_core::naming::mixed_file(SYNC_BASE, 1))
+    }
+
+    #[test]
+    fn post_stop_mix_with_upload_off_still_makes_the_mix() {
+        let rec = saved("Weekly sync");
+        let mut env = FakeEnv::new(Some(closed_address().as_str()), Some(KEY));
+        env.upload_enabled = false;
+        mix_saved(&env, &MixNotices::default(), &rec.manifest);
+        assert!(recorder_core::mix::complete_parts(&rec.dir, SYNC_BASE).is_some(), "the mix is in place");
+        let on_disk: RecordingManifest = serde_json::from_slice(&std::fs::read(&rec.manifest).unwrap()).unwrap();
+        assert_eq!(on_disk.mixed.len(), 1, "recording.json names the mixed file");
+        assert!(rec.dir.join(format!("{SYNC_BASE} - mic.ogg")).exists(), "the two tracks stay");
+        assert!(env.notes.lock().unwrap().is_empty());
+        assert!(env.counts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn post_stop_mixer_thread_mixes_each_path_it_is_sent_and_stops_when_the_sender_is_gone() {
+        let one = saved("Weekly sync");
+        let two = saved("Weekly sync");
+        let env = Arc::new(FakeEnv::new(None, None));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = spawn_mixer(env.clone(), MixNotices::default(), rx);
+        tx.send(one.manifest.clone()).unwrap();
+        tx.send(two.manifest.clone()).unwrap();
+        drop(tx);
+        worker.join().unwrap();
+        for rec in [&one, &two] {
+            assert!(recorder_core::mix::complete_parts(&rec.dir, SYNC_BASE).is_some());
+        }
+    }
+
+    #[test]
+    fn upload_reuses_the_post_stop_mix_and_does_not_mix_again() {
+        let rec = saved("Weekly sync");
+        let env = FakeEnv::new(Some(closed_address().as_str()), Some(KEY));
+        let notices = MixNotices::default();
+        mix_saved(&env, &notices, &rec.manifest);
+        let part = mixed_part(&rec);
+        let before = (std::fs::metadata(&part).unwrap().modified().unwrap(), std::fs::metadata(&part).unwrap().len());
+        let marker = rec.dir.join(recorder_core::naming::mixed_marker_file(SYNC_BASE));
+        let marker_before = std::fs::metadata(&marker).unwrap().modified().unwrap();
+
+        let mut u = uploader_for(&rec).with_mix_notices(notices);
+        u.tick(&env, SystemTime::now());
+
+        let after = (std::fs::metadata(&part).unwrap().modified().unwrap(), std::fs::metadata(&part).unwrap().len());
+        assert_eq!(before, after, "the mixed file was not rewritten");
+        assert_eq!(std::fs::metadata(&marker).unwrap().modified().unwrap(), marker_before);
+        assert_eq!(*env.notes.lock().unwrap(), vec![Note::UploadFailed { retrying: true }]);
+        assert_eq!(u.queue().items()[0].audio_set, Some(upload::AudioSet::Mixed), "the first create lists the mix");
+    }
+
+    #[test]
+    fn a_mix_that_fails_after_stop_and_again_in_the_upload_shows_one_notice() {
+        let rec = saved_audio("Weekly sync", false);
+        let env = FakeEnv::new(Some(closed_address().as_str()), Some(KEY));
+        let notices = MixNotices::default();
+        mix_saved(&env, &notices, &rec.manifest);
+        assert_eq!(*env.notes.lock().unwrap(), vec![Note::MixFailed]);
+
+        let mut u = uploader_for(&rec).with_mix_notices(notices);
+        u.tick(&env, SystemTime::now());
+        assert_eq!(
+            env.notes.lock().unwrap().iter().filter(|n| **n == Note::MixFailed).count(),
+            1,
+            "the upload's own mix attempt did not announce it again"
+        );
+        assert!(env.notes.lock().unwrap().contains(&Note::UploadFailed { retrying: true }), "the tracks still go");
+    }
+
+    #[test]
+    fn a_post_stop_mix_that_cannot_read_the_manifest_is_logged_and_counted_not_swallowed() {
+        let env = FakeEnv::new(None, None);
+        let gone = std::env::temp_dir().join(format!("rc-gone-{}", Uuid::new_v4())).join("x - recording.json");
+        mix_saved(&env, &MixNotices::default(), &gone);
+        assert_eq!(*env.counts.lock().unwrap(), vec!["mix_failures".to_string()]);
+        assert!(env.notes.lock().unwrap().is_empty(), "nothing to tell the user about a folder that is gone");
     }
 
     #[test]

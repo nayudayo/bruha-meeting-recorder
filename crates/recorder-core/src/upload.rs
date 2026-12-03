@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::manifest::{self, MixedEntry, RecordingManifest, Source};
+use crate::manifest::{self, ManifestStatus, MixedEntry, RecordingManifest, Source};
 use crate::mix::{self, MixError, MixOutcome};
 use crate::naming::{TrackKind, manifest_file};
 use crate::sidecar::{jsonl_file, vtt_file};
@@ -450,6 +450,34 @@ fn prepare_audio(
         emit(UploadEvent::MixFailed { recording: id, error });
     }
     manifest
+}
+
+/// Mixes a finished recording's two tracks, whether or not it will ever be uploaded. The app runs
+/// this once after Stop, and the Library runs it for an older recording that has no mix. It is the
+/// same step the upload worker runs first ([`prepare_audio`]): same folder lock, and a finished
+/// mix is reused, so the upload that follows never mixes again. Returns the manifest as it now
+/// stands (its `mixed` list is empty when the mix failed, with [`UploadEvent::MixFailed`] emitted).
+///
+/// A recording still in progress (status `Recording`, or no end time) is returned unchanged and
+/// never mixed. A manifest that cannot be read is an error.
+pub fn mix_recording(
+    manifest_path: &Path,
+    emit: &mut dyn FnMut(UploadEvent),
+) -> Result<RecordingManifest> {
+    mix_recording_with(manifest_path, &real_mixer, emit)
+}
+
+fn mix_recording_with(
+    manifest_path: &Path,
+    mixer: &Mixer<'_>,
+    emit: &mut dyn FnMut(UploadEvent),
+) -> Result<RecordingManifest> {
+    let manifest = read_manifest(manifest_path)?;
+    if manifest.status == ManifestStatus::Recording || manifest.ended_at.is_none() {
+        return Ok(manifest);
+    }
+    let id = manifest.client_recording_id;
+    Ok(prepare_audio(manifest_path, manifest, id, mixer, emit))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1884,6 +1912,77 @@ mod tests {
             assert_eq!(calls.load(Ordering::SeqCst), 1, "mixed again");
             assert!(complete_parts(&f.dir, BASE).is_some());
             assert_eq!(again.mixed.len(), 1);
+        }
+
+        #[test]
+        fn mixing_after_stop_leaves_a_mix_the_upload_step_reuses_without_mixing_again() {
+            let f = folder();
+            let mut events = Vec::new();
+            let mixed = mix_recording_with(&f.manifest_path, &real_mix, &mut |e| events.push(e)).unwrap();
+            assert_eq!(events, vec![UploadEvent::Mixing(mixed.client_recording_id)]);
+            assert_eq!(mixed.mixed.len(), 1);
+            assert_eq!(on_disk(&f), mixed, "recording.json names the mix");
+            let before = fs::metadata(f.dir.join(naming::mixed_file(BASE, 1))).unwrap().modified().unwrap();
+
+            let calls = AtomicUsize::new(0);
+            let counting = |a: &[PathBuf], b: &[PathBuf], o: &Path, base: &str| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                real_mix(a, b, o, base)
+            };
+            let (again, events) = prepare(&f, on_disk(&f), &counting);
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "the upload step did not mix a second time");
+            assert!(events.is_empty(), "{events:?}");
+            assert_eq!(again.mixed, mixed.mixed);
+            let after = fs::metadata(f.dir.join(naming::mixed_file(BASE, 1))).unwrap().modified().unwrap();
+            assert_eq!(before, after);
+        }
+
+        #[test]
+        fn mixing_twice_after_stop_mixes_once() {
+            let f = folder();
+            let calls = AtomicUsize::new(0);
+            let counting = |a: &[PathBuf], b: &[PathBuf], o: &Path, base: &str| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                real_mix(a, b, o, base)
+            };
+            mix_recording_with(&f.manifest_path, &counting, &mut |_| {}).unwrap();
+            mix_recording_with(&f.manifest_path, &counting, &mut |_| {}).unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+
+        #[test]
+        fn a_recording_still_in_progress_is_never_mixed() {
+            let f = folder();
+            let mut live = f.manifest.clone();
+            live.status = ManifestStatus::Recording;
+            live.ended_at = None;
+            write_atomic(&f.manifest_path, &live).unwrap();
+            let never: &Mixer<'_> = &|_: &[PathBuf], _: &[PathBuf], _: &Path, _: &str| -> std::result::Result<MixOutcome, MixError> {
+                panic!("a live recording must not be mixed")
+            };
+            let out = mix_recording_with(&f.manifest_path, never, &mut |_| panic!("no event")).unwrap();
+            assert!(out.mixed.is_empty());
+            assert!(!f.dir.join(naming::mixed_file(BASE, 1)).exists());
+        }
+
+        #[test]
+        fn a_failed_mix_after_stop_reports_and_writes_no_mixed_entry() {
+            let f = folder();
+            let failing = |_: &[PathBuf], _: &[PathBuf], _: &Path, _: &str| -> std::result::Result<MixOutcome, MixError> {
+                Err(MixError::NoInput)
+            };
+            let mut events = Vec::new();
+            let out = mix_recording_with(&f.manifest_path, &failing, &mut |e| events.push(e)).unwrap();
+            assert!(out.mixed.is_empty());
+            assert!(events.iter().any(|e| matches!(e, UploadEvent::MixFailed { .. })), "{events:?}");
+            assert!(on_disk(&f).mixed.is_empty());
+        }
+
+        #[test]
+        fn a_missing_manifest_is_an_error_not_a_silent_skip() {
+            let f = folder();
+            let gone = f.dir.join("nothing - recording.json");
+            assert!(matches!(mix_recording(&gone, &mut |_| {}), Err(Error::Io { .. })));
         }
 
         #[test]

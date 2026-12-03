@@ -73,6 +73,19 @@ pub fn manifest_file(base: &str) -> String {
     format!("{base} - recording.json")
 }
 
+/// The ending every recording's manifest file name carries.
+pub const MANIFEST_SUFFIX: &str = " - recording.json";
+
+/// A finished transcript beside the recording: `ext` is `txt`, `vtt` or `json`.
+pub fn transcript_file(base: &str, ext: &str) -> String {
+    format!("{base} - transcript.{ext}")
+}
+
+/// The draft written while a recording runs; it stays on this computer.
+pub fn live_transcript_file(base: &str) -> String {
+    format!("{base} - live transcript.vtt")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

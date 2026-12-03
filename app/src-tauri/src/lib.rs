@@ -5,6 +5,7 @@
 pub mod engine;
 pub mod ipc;
 pub mod keystore;
+pub mod library;
 pub mod recovery;
 pub mod settings;
 pub mod tray;
@@ -27,7 +28,7 @@ use crate::ipc::{Bridge, ConnEvent, Reply};
 use crate::keystore::Keystore;
 use crate::settings::{Settings, resolve_server_url};
 use crate::tray::{MenuAction, Os, TrayController};
-use crate::uploader::{Snapshot, UploadEnv, Uploader, Wake};
+use crate::uploader::{MixNotices, Snapshot, UploadEnv, Uploader, Wake};
 
 const CONSENT_WINDOW: &str = "consent";
 const SETTINGS_WINDOW: &str = "settings";
@@ -39,6 +40,8 @@ struct Shared {
     keystore: Keystore,
     log_dir: PathBuf,
     recordings_dir: PathBuf,
+    /// The upload queue file the upload worker keeps; the Library reads it, never writes it.
+    queue_path: PathBuf,
     /// True while a native host (Chrome with the extension) is connected; the Settings window
     /// shows it.
     extension_connected: bool,
@@ -447,6 +450,20 @@ fn load_upload_queue(path: &Path, log: &Logger) -> UploadQueue {
     }
 }
 
+/// What happens when a recording is saved (a Stop, or a recovery after a crash): its path goes to
+/// the mixer, whether or not upload is on, and to the upload worker. Sending is all this does, so
+/// the engine lock is never held for the mix.
+fn saved_hook(mix: Sender<PathBuf>, uploads: Sender<Wake>) -> Box<dyn Fn(PathBuf) + Send> {
+    Box::new(move |path| {
+        if let Err(e) = mix.send(path.clone()) {
+            eprintln!("saved recording not queued for mixing: {e}");
+        }
+        if let Err(e) = uploads.send(Wake::Saved(path)) {
+            eprintln!("saved recording not queued: {e}");
+        }
+    })
+}
+
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -461,7 +478,15 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_notification::init())
-        .invoke_handler(tauri::generate_handler![get_settings, save_settings, set_key, ack_consent])
+        .invoke_handler(tauri::generate_handler![
+            get_settings,
+            save_settings,
+            set_key,
+            ack_consent,
+            library::library_list,
+            library::library_reveal,
+            library::ensure_mixed
+        ])
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -490,13 +515,10 @@ pub fn run() {
                 log.clone(),
             )
             .with_usage_file(data_dir.join("usage.json"));
-            let hook = wake_tx.clone();
-            engine.on_stopped = Box::new(move |path| {
-                if let Err(e) = hook.send(Wake::Saved(path)) {
-                    eprintln!("saved recording not queued: {e}");
-                }
-            });
-            let upload_queue = load_upload_queue(&data_dir.join("upload-queue.json"), &log);
+            let (mix_tx, mix_rx) = channel::<PathBuf>();
+            engine.on_stopped = saved_hook(mix_tx, wake_tx.clone());
+            let queue_path = data_dir.join("upload-queue.json");
+            let upload_queue = load_upload_queue(&queue_path, &log);
 
             // Recordings a crash left half-written become ordinary finished ones.
             for recovered in recovery::scan(&recordings_dir, &log) {
@@ -513,17 +535,21 @@ pub fn run() {
                 keystore: Keystore::new(config_dir.join("recorder-key")),
                 log_dir,
                 recordings_dir,
+                queue_path,
                 extension_connected: false,
                 bridge: Bridge::new(),
                 uploads: wake_tx,
             }));
+            let upload_env = Arc::new(AppUploadEnv {
+                shared: shared.clone(),
+                notifier: Arc::new(TauriNotifier(handle.clone())),
+                log: log.clone(),
+            });
+            let mix_notices = MixNotices::default();
+            uploader::spawn_mixer(upload_env.clone(), mix_notices.clone(), mix_rx);
             uploader::spawn(
-                Arc::new(AppUploadEnv {
-                    shared: shared.clone(),
-                    notifier: Arc::new(TauriNotifier(handle.clone())),
-                    log: log.clone(),
-                }),
-                Uploader::new(upload_queue),
+                upload_env,
+                Uploader::new(upload_queue).with_mix_notices(mix_notices),
                 wake_rx,
             );
             install_host_manifest(&log);
@@ -610,6 +636,26 @@ mod tests {
         let stored = settings_view(&some_settings(), &keystore, false);
         assert!(stored.has_key && stored.key_error.is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_saved_recording_goes_to_the_mixer_and_to_the_upload_worker() {
+        let (mix_tx, mix_rx) = channel::<PathBuf>();
+        let (wake_tx, wake_rx) = channel::<Wake>();
+        let hook = saved_hook(mix_tx, wake_tx);
+        let path = PathBuf::from("/recordings/x/x - recording.json");
+        hook(path.clone());
+        assert_eq!(mix_rx.try_recv().unwrap(), path);
+        assert!(matches!(wake_rx.try_recv().unwrap(), Wake::Saved(p) if p == path));
+    }
+
+    #[test]
+    fn a_saved_recording_still_reaches_the_upload_worker_when_the_mixer_is_gone() {
+        let (mix_tx, mix_rx) = channel::<PathBuf>();
+        let (wake_tx, wake_rx) = channel::<Wake>();
+        drop(mix_rx);
+        saved_hook(mix_tx, wake_tx)(PathBuf::from("a - recording.json"));
+        assert!(matches!(wake_rx.try_recv().unwrap(), Wake::Saved(_)));
     }
 
     #[test]

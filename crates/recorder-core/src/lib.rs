@@ -1,5 +1,6 @@
 pub mod clock;
 pub mod encoder;
+pub mod library;
 pub mod liveness;
 pub mod manifest;
 pub mod messages;
