@@ -47,6 +47,15 @@ pub struct TrackEntry {
     pub duration_ms: u64,
 }
 
+/// One part of the mixed file (mic and meeting in one track) that goes to bruhaOS in place of the
+/// two separate tracks. Written by the upload step once the mix is complete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MixedEntry {
+    pub part: u32,
+    pub filename: String,
+    pub bytes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordingManifest {
     pub schema_version: u32,
@@ -59,6 +68,10 @@ pub struct RecordingManifest {
     pub duration_ms: u64,
     pub pauses: Vec<Pause>,
     pub tracks: Vec<TrackEntry>,
+    /// The parts of the mixed file, empty until a mix finished. Absent from older manifests and
+    /// from the JSON while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mixed: Vec<MixedEntry>,
     pub speaker_source: SpeakerSource,
     pub warnings: Vec<String>,
     pub status: ManifestStatus,
@@ -103,6 +116,7 @@ mod tests {
                 bytes: 20_873,
                 duration_ms: 5000,
             }],
+            mixed: vec![],
             speaker_source: SpeakerSource::None,
             warnings: vec![],
             status: ManifestStatus::Recording,
@@ -133,6 +147,21 @@ mod tests {
         assert!(json.contains(r#""speaker_source":"none""#), "{json}");
         assert!(json.contains(r#""kind":"mic""#), "{json}");
         assert!(json.contains(r#""schema_version":1"#), "{json}");
+    }
+
+    #[test]
+    fn mixed_entries_are_written_only_when_present_and_old_manifests_still_read() {
+        let mut m = sample();
+        let plain = serde_json::to_string(&m).unwrap();
+        assert!(!plain.contains("mixed"), "{plain}");
+        let old: RecordingManifest = serde_json::from_str(&plain).unwrap();
+        assert!(old.mixed.is_empty());
+
+        m.mixed = vec![MixedEntry { part: 1, filename: "x - recording.ogg".into(), bytes: 9 }];
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(json.contains(r#""mixed":[{"part":1,"filename":"x - recording.ogg","bytes":9}]"#), "{json}");
+        let back: RecordingManifest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, m);
     }
 
     #[test]

@@ -119,6 +119,7 @@ fn recording(case: &str, client_recording_id: Uuid) -> Rec {
             track(TrackKind::Mic, &mic, MIC_BYTES),
             track(TrackKind::Meeting, &meeting, MEETING_BYTES),
         ],
+        mixed: vec![],
         speaker_source: SpeakerSource::None,
         warnings: vec![],
         status: ManifestStatus::Complete,

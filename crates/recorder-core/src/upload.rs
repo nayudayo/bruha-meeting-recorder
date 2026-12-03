@@ -22,7 +22,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::manifest::{RecordingManifest, Source};
+use crate::manifest::{self, MixedEntry, RecordingManifest, Source};
+use crate::mix::{self, MixError, MixOutcome};
 use crate::naming::{TrackKind, manifest_file};
 use crate::sidecar::{jsonl_file, vtt_file};
 use crate::{Error, Result};
@@ -179,7 +180,8 @@ pub fn classify(op: Op, status: u16, body: &str) -> Outcome {
 /// A file of one recording that exists on disk and is a candidate for upload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileOnDisk {
-    /// The wire name of the kind: `mic`, `meeting`, `speakers_vtt`, `speakers_jsonl`, `manifest`.
+    /// The wire name of the kind: `mixed`, `mic`, `meeting`, `speakers_vtt`, `speakers_jsonl`,
+    /// `manifest`.
     pub kind: &'static str,
     pub part: u32,
     pub filename: String,
@@ -228,19 +230,27 @@ fn stat(dir: &Path, name: &str, kind: &'static str, part: u32) -> Option<FileOnD
     Some(FileOnDisk { kind, part, filename: name.to_string(), path, size_bytes: meta.len() })
 }
 
-/// Every file of a recording that is on disk: the audio parts the manifest lists, the two speaker
-/// files if they were written, and `recording.json`. A track part the manifest names, or the
-/// manifest file itself, missing from `dir` is a [`MissingFile`]. A 0-byte file is listed here;
-/// [`create_body`] and the worker leave it out.
+/// Every file of a recording that is on disk: the audio, the two speaker files if they were
+/// written, and `recording.json`. The audio is the mixed parts when the manifest lists a mixed set
+/// (the two tracks stay on this computer), otherwise the two tracks' parts. An audio part the
+/// manifest names, or the manifest file itself, missing from `dir` is a [`MissingFile`]. A 0-byte
+/// file is listed here; [`create_body`] and the worker leave it out.
 pub fn files_on_disk(
     dir: &Path,
     m: &RecordingManifest,
 ) -> std::result::Result<Vec<FileOnDisk>, MissingFile> {
     let missing = |name: &str| MissingFile { name: name.to_string() };
     let mut files = Vec::new();
-    for track in &m.tracks {
-        let found = stat(dir, &track.filename, track_wire_name(track.kind), track.part);
-        files.push(found.ok_or_else(|| missing(&track.filename))?);
+    if m.mixed.is_empty() {
+        for track in &m.tracks {
+            let found = stat(dir, &track.filename, track_wire_name(track.kind), track.part);
+            files.push(found.ok_or_else(|| missing(&track.filename))?);
+        }
+    } else {
+        for part in &m.mixed {
+            let found = stat(dir, &part.filename, "mixed", part.part);
+            files.push(found.ok_or_else(|| missing(&part.filename))?);
+        }
     }
     let base = m
         .tracks
@@ -289,6 +299,153 @@ pub fn create_body(m: &RecordingManifest, files: &[FileOnDisk]) -> Value {
         body["meetCode"] = json!(code);
     }
     body
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mixing before upload
+// ---------------------------------------------------------------------------------------------
+
+/// Something that happened while a recording was prepared for upload, for the caller to log or
+/// show. None of it stops the upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UploadEvent {
+    /// The two tracks are being mixed. Not sent when a finished mix is reused.
+    Mixing(Uuid),
+    /// Mixing failed, so the two separate tracks are uploaded instead.
+    MixFailed { recording: Uuid, error: String },
+    /// A mix finished but its work folder could not be removed.
+    MixWorkFolderLeft { recording: Uuid, path: PathBuf },
+}
+
+/// What turns the two tracks into the mixed file. [`mix::mix_tracks`] outside tests.
+type Mixer<'a> =
+    dyn Fn(&[PathBuf], &[PathBuf], &Path, &str) -> std::result::Result<MixOutcome, MixError> + Sync + 'a;
+
+fn real_mixer(
+    mic: &[PathBuf],
+    meeting: &[PathBuf],
+    out_dir: &Path,
+    base: &str,
+) -> std::result::Result<MixOutcome, MixError> {
+    mix::mix_tracks(mic, meeting, out_dir, base)
+}
+
+/// Held while one process or thread mixes into a recording folder. `mix_tracks` clears the other
+/// `.mix-*` work folders in the folder when it starts, so two mixes at once would delete each
+/// other's work. The lock is advisory and the OS drops it when the file closes, a crash included.
+const MIX_LOCK_FILE: &str = ".mix.lock";
+
+struct MixLock {
+    _held: fs::File,
+}
+
+impl MixLock {
+    /// Waits for any mix already running in `dir` to finish.
+    fn acquire(dir: &Path) -> std::result::Result<Self, String> {
+        let path = dir.join(MIX_LOCK_FILE);
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+        file.lock().map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
+        Ok(Self { _held: file })
+    }
+}
+
+fn mixed_entries(parts: &[PathBuf]) -> std::result::Result<Vec<MixedEntry>, String> {
+    (1u32..)
+        .zip(parts)
+        .map(|(part, path)| {
+            let bytes = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.len();
+            let filename = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            Ok(MixedEntry { part, filename, bytes })
+        })
+        .collect()
+}
+
+/// The track part paths of one kind, in part order.
+fn track_paths(dir: &Path, m: &RecordingManifest, kind: TrackKind) -> Vec<PathBuf> {
+    let mut parts: Vec<(u32, PathBuf)> = m
+        .tracks
+        .iter()
+        .filter(|t| t.kind == kind)
+        .map(|t| (t.part, dir.join(&t.filename)))
+        .collect();
+    parts.sort_by_key(|(part, _)| *part);
+    parts.into_iter().map(|(_, path)| path).collect()
+}
+
+/// Gets the audio ready for upload and returns the manifest to upload with: it lists the mixed
+/// parts when a mix is in place, and none when the two tracks must go instead.
+///
+/// A finished mix is reused only when [`mix::complete_parts`] says it is complete; the presence of
+/// `<base> - recording.ogg` decides nothing. Otherwise the tracks are mixed. A mix that fails
+/// never fails the upload: the error comes back as [`UploadEvent::MixFailed`] and the two tracks go
+/// up as before. Only one mix runs in a folder at a time (see [`MixLock`]).
+///
+/// `recording.json` on disk is rewritten when its `mixed` list changes, so the copy that is
+/// uploaded matches the files that go with it.
+fn prepare_audio(
+    manifest_path: &Path,
+    mut manifest: RecordingManifest,
+    id: Uuid,
+    mixer: &Mixer<'_>,
+    emit: &mut dyn FnMut(UploadEvent),
+) -> RecordingManifest {
+    let dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let Some(base) = manifest
+        .tracks
+        .first()
+        .and_then(|t| base_of_track(&t.filename))
+        .map(str::to_string)
+    else {
+        manifest.mixed.clear();
+        return manifest;
+    };
+    let mic = track_paths(dir, &manifest, TrackKind::Mic);
+    let meeting = track_paths(dir, &manifest, TrackKind::Meeting);
+
+    // The manifest is rewritten under the lock too: every writer shares one `.tmp` name.
+    let (wanted, error) = match MixLock::acquire(dir) {
+        Err(error) => (Vec::new(), Some(error)),
+        Ok(_lock) => {
+            let mixed = (|| {
+                let parts = match mix::complete_parts(dir, &base) {
+                    Some(parts) => parts,
+                    None => {
+                        emit(UploadEvent::Mixing(id));
+                        let outcome = mixer(&mic, &meeting, dir, &base).map_err(|e| e.to_string())?;
+                        if let Some(path) = outcome.leftover_work_dir {
+                            emit(UploadEvent::MixWorkFolderLeft { recording: id, path });
+                        }
+                        outcome.parts
+                    }
+                };
+                mixed_entries(&parts)
+            })();
+            let (mut wanted, mut error) = match mixed {
+                Ok(entries) => (entries, None),
+                Err(error) => (Vec::new(), Some(error)),
+            };
+            if manifest.mixed != wanted {
+                let mut updated = manifest.clone();
+                updated.mixed.clone_from(&wanted);
+                if let Err(e) = manifest::write_atomic(manifest_path, &updated) {
+                    // The uploaded recording.json would not match the files, so send the tracks.
+                    wanted.clear();
+                    error.get_or_insert_with(|| format!("recording.json could not be updated: {e}"));
+                }
+            }
+            (wanted, error)
+        }
+    };
+    manifest.mixed = wanted;
+    if let Some(error) = error {
+        emit(UploadEvent::MixFailed { recording: id, error });
+    }
+    manifest
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -922,6 +1079,7 @@ fn upload_one(
     env: (&Client, &Url, &str),
     now: SystemTime,
     progress: &mut dyn FnMut(UploadProgress),
+    events: &mut dyn FnMut(UploadEvent),
     hooks: &mut Hooks,
 ) -> RunOutcome {
     let id = item.id;
@@ -944,6 +1102,7 @@ fn upload_one(
         return fail(queue, id, started_with, MSG_NO_END, None, None);
     }
     let dir = item.manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let manifest = prepare_audio(&item.manifest_path, manifest, id, &real_mixer, events);
     let files = match files_on_disk(dir, &manifest) {
         Ok(files) => files,
         Err(missing) => {
@@ -1012,6 +1171,7 @@ fn run_inner(
     settings: &WorkerSettings,
     now: SystemTime,
     progress: &mut dyn FnMut(UploadProgress),
+    events: &mut dyn FnMut(UploadEvent),
     hooks: &mut Hooks,
 ) -> RunOutcome {
     let Some(item) = queue.next_due(now) else {
@@ -1025,10 +1185,13 @@ fn run_inner(
     let Some(key) = filled(&settings.key) else {
         return RunOutcome::WaitingForKey;
     };
-    upload_one(queue, item, (client, &base, &key), now, progress, hooks)
+    upload_one(queue, item, (client, &base, &key), now, progress, events, hooks)
 }
 
 /// Uploads the next due recording, if any, start to finish. Serial: one recording per call.
+///
+/// The recording's two tracks are mixed into one file first, and that file goes up in their place
+/// (see [`prepare_audio`]). A mix that fails does not fail the upload.
 pub fn run_once(
     queue: &mut UploadQueue,
     client: &Client,
@@ -1036,7 +1199,20 @@ pub fn run_once(
     now: SystemTime,
     progress: &mut dyn FnMut(UploadProgress),
 ) -> RunOutcome {
-    run_inner(queue, client, settings, now, progress, &mut Hooks::none())
+    run_once_observed(queue, client, settings, now, progress, &mut |_| {})
+}
+
+/// [`run_once`] that also reports what happened while the audio was prepared (a mix started, a
+/// mix failed and the tracks go up instead).
+pub fn run_once_observed(
+    queue: &mut UploadQueue,
+    client: &Client,
+    settings: &WorkerSettings,
+    now: SystemTime,
+    progress: &mut dyn FnMut(UploadProgress),
+    events: &mut dyn FnMut(UploadEvent),
+) -> RunOutcome {
+    run_inner(queue, client, settings, now, progress, events, &mut Hooks::none())
 }
 
 /// [`run_once`] with a hook that may rewrite each `PUT` before it is sent. Test builds only.
@@ -1049,7 +1225,7 @@ pub fn run_once_with(
     progress: &mut dyn FnMut(UploadProgress),
     transform: Option<&mut PutTransform>,
 ) -> RunOutcome {
-    run_inner(queue, client, settings, now, progress, &mut Hooks { put: transform })
+    run_inner(queue, client, settings, now, progress, &mut |_| {}, &mut Hooks { put: transform })
 }
 
 #[cfg(test)]
@@ -1500,5 +1676,245 @@ mod tests {
         let out = run_once(&mut queue, &client, &settings, SystemTime::now(), &mut |_| {});
         assert_eq!(out, RunOutcome::WaitingForKey);
         assert_eq!(queue.items()[0].state, ItemState::Queued);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The mixed upload set
+    // -----------------------------------------------------------------------------------------
+
+    mod mixed_set {
+        use std::sync::atomic::AtomicUsize;
+
+        use super::*;
+        use crate::encoder::{EncoderOpts, PartRoller};
+        use crate::manifest::{ManifestStatus, MixedEntry, SCHEMA_VERSION, SpeakerSource, TrackEntry, write_atomic};
+        use crate::mix::complete_parts;
+        use crate::naming;
+
+        const BASE: &str = "2026-12-01 14.30 Weekly sync";
+
+        fn tone(hz: f32) -> Vec<f32> {
+            (0..48_000).map(|i| 0.3 * (2.0 * std::f32::consts::PI * hz * i as f32 / 48_000.0).sin()).collect()
+        }
+
+        struct Folder {
+            dir: PathBuf,
+            manifest_path: PathBuf,
+            manifest: RecordingManifest,
+        }
+
+        impl Drop for Folder {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        /// A finished recording with real one-second Opus tracks and the two speaker files.
+        fn folder() -> Folder {
+            let dir = temp_dir();
+            let mut tracks = Vec::new();
+            for (kind, hz) in [(TrackKind::Mic, 440.0), (TrackKind::Meeting, 1000.0)] {
+                let mut roller = PartRoller::new(&dir, BASE, kind, EncoderOpts::default());
+                roller.write(&tone(hz)).unwrap();
+                for f in roller.finish().unwrap() {
+                    let filename = f.path.file_name().unwrap().to_string_lossy().into_owned();
+                    tracks.push(TrackEntry { kind, part: 1, filename, bytes: f.bytes, duration_ms: f.duration_ms });
+                }
+            }
+            fs::write(dir.join(vtt_file(BASE)), b"WEBVTT\n").unwrap();
+            fs::write(dir.join(jsonl_file(BASE)), b"{}\n").unwrap();
+            let manifest = RecordingManifest {
+                schema_version: SCHEMA_VERSION,
+                client_recording_id: Uuid::new_v4(),
+                title: "Weekly sync".into(),
+                source: Source::Meet,
+                meet_session: None,
+                started_at: "2026-12-01T14:30:05+08:00".into(),
+                ended_at: Some("2026-12-01T14:30:06+08:00".into()),
+                duration_ms: 1_000,
+                pauses: vec![],
+                tracks,
+                mixed: vec![],
+                speaker_source: SpeakerSource::Captions,
+                warnings: vec![],
+                status: ManifestStatus::Complete,
+            };
+            let manifest_path = dir.join(manifest_file(BASE));
+            write_atomic(&manifest_path, &manifest).unwrap();
+            Folder { dir, manifest_path, manifest }
+        }
+
+        fn kinds(files: &[FileOnDisk]) -> Vec<&'static str> {
+            files.iter().map(|f| f.kind).collect()
+        }
+
+        fn real_mix(mic: &[PathBuf], meeting: &[PathBuf], out: &Path, base: &str) -> std::result::Result<MixOutcome, MixError> {
+            mix::mix_tracks(mic, meeting, out, base)
+        }
+
+        fn prepare(f: &Folder, manifest: RecordingManifest, mixer: &Mixer<'_>) -> (RecordingManifest, Vec<UploadEvent>) {
+            let mut events = Vec::new();
+            let out = prepare_audio(&f.manifest_path, manifest, f.manifest.client_recording_id, mixer, &mut |e| events.push(e));
+            (out, events)
+        }
+
+        fn on_disk(f: &Folder) -> RecordingManifest {
+            serde_json::from_slice(&fs::read(&f.manifest_path).unwrap()).unwrap()
+        }
+
+        #[test]
+        fn a_mixed_set_replaces_the_two_tracks_and_the_manifest_records_it() {
+            let f = folder();
+            let (m, events) = prepare(&f, f.manifest.clone(), &real_mix);
+            assert_eq!(events, vec![UploadEvent::Mixing(m.client_recording_id)]);
+            let parts = complete_parts(&f.dir, BASE).expect("a complete set");
+            let bytes = fs::metadata(&parts[0]).unwrap().len();
+            assert_eq!(m.mixed, vec![MixedEntry { part: 1, filename: format!("{BASE} - recording.ogg"), bytes }]);
+            assert_eq!(on_disk(&f), m, "recording.json says the same");
+            let files = files_on_disk(&f.dir, &m).unwrap();
+            assert_eq!(kinds(&files), vec!["mixed", "speakers_vtt", "speakers_jsonl", "manifest"]);
+            let body = create_body(&m, &files);
+            assert_eq!(body["files"][0]["kind"], "mixed");
+            assert_eq!(body["files"][0]["contentType"], "audio/ogg");
+            assert!(files.iter().all(|x| !x.filename.ends_with(".mixed-complete")), "the marker is never listed");
+        }
+
+        #[test]
+        fn a_failed_mix_uploads_the_two_tracks_and_says_why() {
+            let f = folder();
+            let failing = |_: &[PathBuf], _: &[PathBuf], _: &Path, _: &str| -> std::result::Result<MixOutcome, MixError> {
+                Err(MixError::Corrupt { path: PathBuf::from("mic.ogg"), reason: "bad page".into() })
+            };
+            let (m, events) = prepare(&f, f.manifest.clone(), &failing);
+            assert!(m.mixed.is_empty());
+            let id = m.client_recording_id;
+            assert_eq!(events.len(), 2, "{events:?}");
+            assert_eq!(events[0], UploadEvent::Mixing(id));
+            assert!(
+                matches!(&events[1], UploadEvent::MixFailed { recording, error } if *recording == id && error.contains("mic.ogg") && error.contains("bad page")),
+                "{events:?}"
+            );
+            let files = files_on_disk(&f.dir, &m).unwrap();
+            assert_eq!(kinds(&files), vec!["mic", "meeting", "speakers_vtt", "speakers_jsonl", "manifest"]);
+            assert!(!f.dir.join(naming::mixed_file(BASE, 1)).exists());
+        }
+
+        #[test]
+        fn a_stale_mixed_entry_is_dropped_when_the_next_mix_fails() {
+            let f = folder();
+            let (mixed, _) = prepare(&f, f.manifest.clone(), &real_mix);
+            assert!(!mixed.mixed.is_empty());
+            for p in fs::read_dir(&f.dir).unwrap().flatten().map(|e| e.path()) {
+                if p.to_string_lossy().contains(" - recording.") && !p.to_string_lossy().ends_with(".json") {
+                    fs::remove_file(p).unwrap();
+                }
+            }
+            let failing = |_: &[PathBuf], _: &[PathBuf], _: &Path, _: &str| -> std::result::Result<MixOutcome, MixError> {
+                Err(MixError::NoInput)
+            };
+            let (m, _) = prepare(&f, on_disk(&f), &failing);
+            assert!(m.mixed.is_empty());
+            assert!(on_disk(&f).mixed.is_empty(), "recording.json no longer names a mixed set");
+        }
+
+        #[test]
+        fn a_complete_mixed_set_is_reused_without_mixing_again() {
+            let f = folder();
+            let (first, _) = prepare(&f, f.manifest.clone(), &real_mix);
+            let calls = AtomicUsize::new(0);
+            let counting = |a: &[PathBuf], b: &[PathBuf], o: &Path, base: &str| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                real_mix(a, b, o, base)
+            };
+            let (again, events) = prepare(&f, on_disk(&f), &counting);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(events.is_empty(), "{events:?}");
+            assert_eq!(again.mixed, first.mixed);
+        }
+
+        #[test]
+        fn a_recording_ogg_without_its_marker_is_not_trusted() {
+            let f = folder();
+            let (first, _) = prepare(&f, f.manifest.clone(), &real_mix);
+            fs::remove_file(f.dir.join(naming::mixed_marker_file(BASE))).unwrap();
+            assert!(f.dir.join(naming::mixed_file(BASE, 1)).exists());
+            let calls = AtomicUsize::new(0);
+            let counting = |a: &[PathBuf], b: &[PathBuf], o: &Path, base: &str| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                real_mix(a, b, o, base)
+            };
+            let (again, _) = prepare(&f, first, &counting);
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "mixed again");
+            assert!(complete_parts(&f.dir, BASE).is_some());
+            assert_eq!(again.mixed.len(), 1);
+        }
+
+        #[test]
+        fn a_work_folder_that_could_not_be_removed_is_reported() {
+            let f = folder();
+            let stuck = f.dir.join(".mix-stuck");
+            let leaving = |a: &[PathBuf], b: &[PathBuf], o: &Path, base: &str| -> std::result::Result<MixOutcome, MixError> {
+                let mut outcome = real_mix(a, b, o, base)?;
+                outcome.leftover_work_dir = Some(stuck.clone());
+                Ok(outcome)
+            };
+            let (m, events) = prepare(&f, f.manifest.clone(), &leaving);
+            assert_eq!(m.mixed.len(), 1, "the mix still counts");
+            assert!(events.contains(&UploadEvent::MixWorkFolderLeft {
+                recording: m.client_recording_id,
+                path: stuck.clone()
+            }));
+        }
+
+        #[test]
+        fn two_callers_on_one_folder_mix_once_and_never_at_the_same_time() {
+            let f = folder();
+            let calls = AtomicUsize::new(0);
+            let running = AtomicUsize::new(0);
+            let overlap = AtomicUsize::new(0);
+            let slow: &Mixer<'_> = &|a: &[PathBuf], b: &[PathBuf], o: &Path, base: &str| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if running.fetch_add(1, Ordering::SeqCst) > 0 {
+                    overlap.fetch_add(1, Ordering::SeqCst);
+                }
+                std::thread::sleep(Duration::from_millis(150));
+                let out = real_mix(a, b, o, base);
+                running.fetch_sub(1, Ordering::SeqCst);
+                out
+            };
+            let results: Vec<RecordingManifest> = std::thread::scope(|s| {
+                let handles: Vec<_> = (0..4)
+                    .map(|_| s.spawn(|| prepare(&f, f.manifest.clone(), slow).0))
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            assert_eq!(overlap.load(Ordering::SeqCst), 0, "two mixes ran in one folder at once");
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "the later callers reused the finished mix");
+            assert!(results.iter().all(|m| m.mixed.len() == 1));
+        }
+
+        #[test]
+        fn a_manifest_that_names_a_mixed_part_missing_from_disk_is_a_missing_file() {
+            let f = folder();
+            let mut m = f.manifest.clone();
+            m.mixed = vec![MixedEntry { part: 1, filename: format!("{BASE} - recording.ogg"), bytes: 5 }];
+            assert_eq!(
+                files_on_disk(&f.dir, &m),
+                Err(MissingFile { name: format!("{BASE} - recording.ogg") })
+            );
+        }
+
+        #[test]
+        fn a_folder_with_no_tracks_is_left_for_the_missing_file_check() {
+            let f = folder();
+            let mut m = f.manifest.clone();
+            m.tracks.clear();
+            let never: &Mixer<'_> = &|_: &[PathBuf], _: &[PathBuf], _: &Path, _: &str| -> std::result::Result<MixOutcome, MixError> {
+                panic!("nothing to mix")
+            };
+            let (out, events) = prepare(&f, m, never);
+            assert!(out.mixed.is_empty());
+            assert!(events.is_empty());
+        }
     }
 }

@@ -12,7 +12,7 @@ use chrono::{DateTime, Local};
 use recorder_core::manifest::RecordingManifest;
 use recorder_core::upload::{
     self, ERR_DAILY_LIMIT, ERR_FILE_MISSING, ERR_KEY_REJECTED, ERR_NO_CONNECTION, HttpClient,
-    ItemState, QueueItem, RunOutcome, Timeouts, UploadQueue, WorkerSettings,
+    ItemState, QueueItem, RunOutcome, Timeouts, UploadEvent, UploadQueue, WorkerSettings,
 };
 use uuid::Uuid;
 
@@ -27,6 +27,26 @@ pub const TICK: Duration = Duration::from_secs(5);
 const DROPPED_NOTICE: Duration = Duration::from_secs(3600);
 /// The key is read from the credential store at most this often while uploads wait.
 const KEY_RECHECK: Duration = Duration::from_secs(60);
+
+/// Logs what happened while a recording's audio was prepared. A failed mix shows one notice per
+/// recording (`noted` remembers which), however many times the upload is tried again.
+fn on_upload_event(env: &dyn UploadEnv, noted: &mut HashSet<Uuid>, event: UploadEvent) {
+    let log = env.log();
+    match event {
+        UploadEvent::Mixing(id) => log.info(&format!("mixing the two tracks of recording {id}")),
+        UploadEvent::MixFailed { recording, error } => {
+            log.error(&format!("mix_failed recording={recording} reason={error}"));
+            env.count("mix_failures", 1);
+            if noted.insert(recording) {
+                env.notify(Note::MixFailed);
+            }
+        }
+        UploadEvent::MixWorkFolderLeft { recording, path } => log.warn(&format!(
+            "mix work folder of recording {recording} could not be removed: {}",
+            path.display()
+        )),
+    }
+}
 
 /// Something that wakes the worker before its next tick.
 #[derive(Debug)]
@@ -98,6 +118,8 @@ pub struct Uploader {
     titles: HashMap<Uuid, String>,
     /// Recordings whose failure was already announced this run.
     announced: HashSet<Uuid>,
+    /// Recordings whose failed mix was already announced this run.
+    mix_noted: HashSet<Uuid>,
     key_cache: Option<(Option<String>, SystemTime)>,
     /// The last key read failed (a locked or damaged credential store), as opposed to no key.
     key_unreadable: bool,
@@ -117,6 +139,7 @@ impl Uploader {
             client,
             titles: HashMap::new(),
             announced: HashSet::new(),
+            mix_noted: HashSet::new(),
             key_cache: None,
             key_unreadable: false,
             dropped: None,
@@ -259,18 +282,27 @@ impl Uploader {
             let current = self.queue.next_due(now);
             let title = current.as_ref().map(|item| self.title(item)).unwrap_or_default();
             let bytes = std::cell::Cell::new(0u64);
-            let outcome = upload::run_once(&mut self.queue, &self.client, &worker, now, &mut |p| {
-                bytes.set(p.bytes_total);
-                env.show(Some(UploadProgress {
-                    title: title.clone(),
-                    phase: UploadPhase::Uploading {
-                        file: p.file_index as u32,
-                        of: p.file_count as u32,
-                        done_bytes: p.bytes_sent,
-                        total_bytes: p.bytes_total,
-                    },
-                }));
-            });
+            // The mix runs here, on the worker's own thread: the app lock is never held for it.
+            let noted = &mut self.mix_noted;
+            let outcome = upload::run_once_observed(
+                &mut self.queue,
+                &self.client,
+                &worker,
+                now,
+                &mut |p| {
+                    bytes.set(p.bytes_total);
+                    env.show(Some(UploadProgress {
+                        title: title.clone(),
+                        phase: UploadPhase::Uploading {
+                            file: p.file_index as u32,
+                            of: p.file_count as u32,
+                            done_bytes: p.bytes_sent,
+                            total_bytes: p.bytes_total,
+                        },
+                    }));
+                },
+                &mut |event| on_upload_event(env, noted, event),
+            );
             let again = matches!(outcome, RunOutcome::Uploaded(_));
             self.report(env, outcome, bytes.get(), &mut waiting, now);
             if !again {
@@ -362,6 +394,7 @@ pub fn spawn(env: Arc<dyn UploadEnv>, mut uploader: Uploader, wake: Receiver<Wak
 mod tests {
     use std::sync::Mutex;
 
+    use recorder_core::encoder::{EncoderOpts, PartRoller};
     use recorder_core::manifest::{ManifestStatus, SCHEMA_VERSION, Source, SpeakerSource, TrackEntry};
     use recorder_core::naming::TrackKind;
 
@@ -435,13 +468,26 @@ mod tests {
         }
     }
 
-    /// A finished recording folder with the two audio tracks and its manifest.
+    /// A finished recording folder with the two audio tracks (one second of real Opus each) and
+    /// its manifest.
     fn saved(title: &str) -> Saved {
+        saved_audio(title, true)
+    }
+
+    /// `real_audio: false` writes bytes the mixer cannot decode.
+    fn saved_audio(title: &str, real_audio: bool) -> Saved {
         let dir = std::env::temp_dir().join(format!("rc-uploader-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let base = format!("2026-12-01 14.30 {title}");
         let track = |kind, name: String| {
-            std::fs::write(dir.join(&name), vec![7u8; 100]).unwrap();
+            if real_audio {
+                let tone: Vec<f32> = (0..48_000).map(|i| 0.3 * (i as f32 * 0.05).sin()).collect();
+                let mut roller = PartRoller::new(&dir, &base, kind, EncoderOpts::default());
+                roller.write(&tone).unwrap();
+                roller.finish().unwrap();
+            } else {
+                std::fs::write(dir.join(&name), vec![7u8; 100]).unwrap();
+            }
             TrackEntry { kind, part: 1, filename: name, bytes: 100, duration_ms: 1000 }
         };
         let manifest = RecordingManifest {
@@ -458,6 +504,7 @@ mod tests {
                 track(TrackKind::Mic, format!("{base} - mic.ogg")),
                 track(TrackKind::Meeting, format!("{base} - meeting.ogg")),
             ],
+            mixed: vec![],
             speaker_source: SpeakerSource::None,
             warnings: vec![],
             status: ManifestStatus::Complete,
@@ -610,6 +657,45 @@ mod tests {
         u.tick(&env, at);
         assert_eq!(env.notes.lock().unwrap().len(), 1);
         assert_eq!(env.counts.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn upload_mixes_the_tracks_before_the_first_request_and_keeps_them_on_the_computer() {
+        let rec = saved("Weekly sync");
+        let mut u = uploader_for(&rec);
+        let env = FakeEnv::new(Some(closed_address().as_str()), Some(KEY));
+        u.tick(&env, SystemTime::now());
+        let base = "2026-12-01 14.30 Weekly sync";
+        assert!(recorder_core::mix::complete_parts(&rec.dir, base).is_some(), "the mix is in place");
+        assert!(rec.dir.join(format!("{base} - mic.ogg")).exists());
+        assert!(rec.dir.join(format!("{base} - meeting.ogg")).exists());
+        let on_disk: RecordingManifest =
+            serde_json::from_slice(&std::fs::read(&rec.manifest).unwrap()).unwrap();
+        assert_eq!(on_disk.mixed.len(), 1, "recording.json names the mixed file");
+        // The mix worked, so the only notice is the failed connection.
+        assert_eq!(*env.notes.lock().unwrap(), vec![Note::UploadFailed { retrying: true }]);
+    }
+
+    #[test]
+    fn upload_a_failed_mix_shows_one_notice_per_recording_and_the_tracks_still_go() {
+        let rec = saved_audio("Weekly sync", false);
+        let mut u = uploader_for(&rec);
+        let env = FakeEnv::new(Some(closed_address().as_str()), Some(KEY));
+        u.tick(&env, SystemTime::now());
+        assert_eq!(
+            *env.notes.lock().unwrap(),
+            vec![Note::MixFailed, Note::UploadFailed { retrying: true }]
+        );
+        assert!(env.counts.lock().unwrap().contains(&"mix_failures".to_string()));
+        // The upload went on after the failed mix: the failure is the dead connection.
+        let ItemState::Failed { last_error, next_at: Some(at), .. } = u.queue().items()[0].state.clone() else {
+            panic!("no retry time");
+        };
+        assert!(last_error.starts_with(ERR_NO_CONNECTION), "{last_error}");
+
+        // The retry tries the mix again, but the notice does not come back.
+        u.tick(&env, at);
+        assert_eq!(env.notes.lock().unwrap().iter().filter(|n| **n == Note::MixFailed).count(), 1);
     }
 
     #[test]

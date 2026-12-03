@@ -14,11 +14,12 @@ use recorder_core::manifest::{
     ManifestStatus, RecordingManifest, SCHEMA_VERSION, Source, SpeakerSource, TrackEntry,
     write_atomic,
 };
+use recorder_core::encoder::{EncoderOpts, PartRoller};
 use recorder_core::naming::TrackKind;
 use recorder_core::upload::{
     ERR_DAILY_LIMIT, ERR_FILE_MISSING, ERR_KEY_REJECTED, ItemState, MissingFile, RunOutcome,
-    Timeouts, UploadProgress, UploadQueue, WorkerSettings, create_body, files_on_disk, http_client,
-    run_once,
+    Timeouts, UploadEvent, UploadProgress, UploadQueue, WorkerSettings, create_body,
+    files_on_disk, http_client, run_once, run_once_observed,
 };
 use uuid::Uuid;
 
@@ -215,6 +216,7 @@ fn recording(speakers: bool) -> Rec {
         duration_ms: 3_125_000,
         pauses: vec![],
         tracks: vec![track(TrackKind::Mic, 1, &mic, 4_000), track(TrackKind::Meeting, 1, &meeting, 6_000)],
+        mixed: vec![],
         speaker_source: if speakers { SpeakerSource::Captions } else { SpeakerSource::None },
         warnings: vec![],
         status: ManifestStatus::Complete,
@@ -791,4 +793,132 @@ fn upload_a_put_transform_truncates_exactly_the_put_it_targets() {
     assert_eq!(puts[0].body.len(), 10, "the targeted PUT was cut");
     assert!(puts[1..].iter().all(|p| p.body.len() > 10), "no other PUT was touched");
     assert_eq!(puts[1].route, "/put/11");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The mixed set
+// ---------------------------------------------------------------------------------------------
+
+const MIXED_SET: [(&str, u32); 4] =
+    [("mixed", 1), ("speakers_vtt", 1), ("speakers_jsonl", 1), ("manifest", 1)];
+const TRACKS_SET: [(&str, u32); 5] =
+    [("mic", 1), ("meeting", 1), ("speakers_vtt", 1), ("speakers_jsonl", 1), ("manifest", 1)];
+
+/// Replaces the fake track bytes of a rig's recording with one second of real Opus each.
+fn with_real_audio(rec: &Rec) {
+    for (kind, hz) in [(TrackKind::Mic, 440.0f32), (TrackKind::Meeting, 1000.0)] {
+        let tone: Vec<f32> = (0..48_000)
+            .map(|i| 0.3 * (2.0 * std::f32::consts::PI * hz * i as f32 / 48_000.0).sin())
+            .collect();
+        let mut roller = PartRoller::new(&rec.dir, BASE, kind, EncoderOpts::default());
+        roller.write(&tone).unwrap();
+        roller.finish().unwrap();
+    }
+}
+
+impl Rig {
+    fn run_observed(&mut self, now: SystemTime) -> (RunOutcome, Vec<UploadEvent>) {
+        let client = http_client(Timeouts { connect: Duration::from_secs(5), overall: Duration::from_secs(20) });
+        let mut events = Vec::new();
+        let out = run_once_observed(&mut self.queue, &client, &self.settings, now, &mut |_| {}, &mut |e| {
+            events.push(e)
+        });
+        (out, events)
+    }
+
+    fn create_kinds(&self) -> Vec<String> {
+        let create = self.server.seen().into_iter().find(|s| s.route == "/api/recordings").expect("a create call");
+        let body: serde_json::Value = serde_json::from_slice(&create.body).unwrap();
+        body["files"].as_array().unwrap().iter().map(|f| f["kind"].as_str().unwrap().to_string()).collect()
+    }
+}
+
+#[test]
+fn upload_sends_the_mixed_file_the_speaker_files_and_the_manifest_and_keeps_the_tracks_local() {
+    let mut rig = rig(true);
+    with_real_audio(&rig.rec);
+    let created = rig.server.created(&MIXED_SET, 1);
+    rig.server.on("POST /api/recordings", vec![created]);
+    rig.ok_tail(&[1, 2, 3, 4]);
+
+    let (out, events) = rig.run_observed(SystemTime::now());
+    assert!(matches!(out, RunOutcome::Uploaded(_)), "{out:?}");
+    assert!(matches!(events.as_slice(), [UploadEvent::Mixing(_)]), "{events:?}");
+    assert_eq!(rig.create_kinds(), vec!["mixed", "speakers_vtt", "speakers_jsonl", "manifest"]);
+    assert_eq!(rig.server.count("PUT /put/5"), 0, "no fifth file");
+
+    let mixed_path = rig.rec.dir.join(format!("{BASE} - recording.ogg"));
+    let puts: Vec<_> = rig.server.seen().into_iter().filter(|s| s.method == "PUT").collect();
+    assert_eq!(puts.len(), 4);
+    assert_eq!(puts[0].body, fs::read(&mixed_path).unwrap(), "the mixed file goes up as it is");
+    assert_eq!(puts[0].headers["content-type"], "audio/ogg");
+    let uploaded_manifest: RecordingManifest = serde_json::from_slice(&puts[3].body).unwrap();
+    assert_eq!(uploaded_manifest.mixed.len(), 1, "the uploaded recording.json names the mixed file");
+    assert_eq!(uploaded_manifest.mixed[0].filename, format!("{BASE} - recording.ogg"));
+
+    // The marker is a local file only, and the two tracks are still on the Desktop.
+    assert!(rig.rec.dir.join(format!("{BASE} - recording.mixed-complete")).exists());
+    assert!(rig.rec.dir.join(format!("{BASE} - mic.ogg")).exists());
+    assert!(rig.rec.dir.join(format!("{BASE} - meeting.ogg")).exists());
+}
+
+#[test]
+fn upload_sends_the_two_tracks_when_the_mix_fails_and_reports_why() {
+    // The fake track bytes of `rig` are not audio, so the mixer refuses them.
+    let mut rig = rig(true);
+    let created = rig.server.created(&TRACKS_SET, 1);
+    rig.server.on("POST /api/recordings", vec![created]);
+    rig.ok_tail(&[1, 2, 3, 4, 5]);
+
+    let (out, events) = rig.run_observed(SystemTime::now());
+    assert!(matches!(out, RunOutcome::Uploaded(_)), "{out:?}");
+    assert!(matches!(events.first(), Some(UploadEvent::Mixing(_))), "{events:?}");
+    assert!(
+        matches!(events.last(), Some(UploadEvent::MixFailed { error, .. }) if error.contains("mic.ogg")),
+        "the error names the bad file: {events:?}"
+    );
+    assert_eq!(rig.create_kinds(), vec!["mic", "meeting", "speakers_vtt", "speakers_jsonl", "manifest"]);
+    let puts: Vec<_> = rig.server.seen().into_iter().filter(|s| s.method == "PUT").collect();
+    assert_eq!(puts[0].body, vec![1u8; 4_000]);
+    assert_eq!(puts[1].body, vec![2u8; 6_000]);
+    assert!(!rig.rec.dir.join(format!("{BASE} - recording.ogg")).exists(), "no half file is left");
+}
+
+#[test]
+fn upload_a_retry_after_a_failed_try_reuses_the_finished_mix() {
+    let mut rig = rig(false);
+    with_real_audio(&rig.rec);
+    let created = rig.server.created(&[("mixed", 1), ("manifest", 1)], 1);
+    rig.server.on("POST /api/recordings", vec![reply(503, "{}"), created]);
+    rig.ok_tail(&[1, 2]);
+    let now = SystemTime::now();
+
+    let (first, first_events) = rig.run_observed(now);
+    assert!(matches!(first, RunOutcome::Failed(..)), "{first:?}");
+    assert!(matches!(first_events.as_slice(), [UploadEvent::Mixing(_)]), "{first_events:?}");
+    let marker = rig.rec.dir.join(format!("{BASE} - recording.mixed-complete"));
+    let marker_body = fs::read(&marker).unwrap();
+
+    let ItemState::Failed { next_at: Some(at), .. } = rig.state() else { panic!("no retry time") };
+    let (second, second_events) = rig.run_observed(at);
+    assert!(matches!(second, RunOutcome::Uploaded(_)), "{second:?}");
+    assert!(second_events.is_empty(), "the second try did not mix again: {second_events:?}");
+    assert_eq!(fs::read(&marker).unwrap(), marker_body);
+    assert_eq!(rig.create_kinds(), vec!["mixed", "manifest"]);
+}
+
+#[test]
+fn upload_without_the_marker_mixes_again_even_when_a_recording_ogg_is_there() {
+    let mut rig = rig(false);
+    with_real_audio(&rig.rec);
+    fs::write(rig.rec.dir.join(format!("{BASE} - recording.ogg")), b"left by a crash").unwrap();
+    let created = rig.server.created(&[("mixed", 1), ("manifest", 1)], 1);
+    rig.server.on("POST /api/recordings", vec![created]);
+    rig.ok_tail(&[1, 2]);
+
+    let (out, events) = rig.run_observed(SystemTime::now());
+    assert!(matches!(out, RunOutcome::Uploaded(_)), "{out:?}");
+    assert!(matches!(events.as_slice(), [UploadEvent::Mixing(_)]), "{events:?}");
+    let puts: Vec<_> = rig.server.seen().into_iter().filter(|s| s.method == "PUT").collect();
+    assert_ne!(puts[0].body, b"left by a crash".to_vec(), "the stray file was replaced, not uploaded");
 }

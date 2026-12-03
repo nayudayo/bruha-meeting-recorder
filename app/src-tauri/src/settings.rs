@@ -1,19 +1,30 @@
 //! The app's settings: a small JSON file in the app config directory, written atomically.
 //!
-//! `server_url` has no default: until the user sets it, finished recordings wait on this computer.
-//! A production address is never baked in (production has no recordings tables yet).
+//! `server_url` starts as [`DEFAULT_SERVER_URL`], so a fresh install uploads without anyone typing
+//! an address. A settings file with no value, or a stored `null` (what older builds wrote for an
+//! address nobody set), reads as that default. An address the user saved is kept as it is, and the
+//! field stays editable. An empty box in Settings saves the default again.
 
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use recorder_core::state;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use url::{Host, Url};
+
+/// Where recordings go until the user picks another address.
+pub const DEFAULT_SERVER_URL: &str = "https://os.bruhaos.com";
+
+fn server_url_or_default<'de, D: Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    let stored = Option::<String>::deserialize(de)?.filter(|s| !s.trim().is_empty());
+    Ok(Some(stored.unwrap_or_else(|| DEFAULT_SERVER_URL.to_string())))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
+    #[serde(deserialize_with = "server_url_or_default")]
     pub server_url: Option<String>,
     pub meet_auto_start: bool,
     pub upload_enabled: bool,
@@ -23,7 +34,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            server_url: None,
+            server_url: Some(DEFAULT_SERVER_URL.to_string()),
             meet_auto_start: false,
             upload_enabled: true,
             consent_acknowledged: false,
@@ -86,6 +97,11 @@ pub fn normalize_server_url(raw: Option<&str>) -> Result<Option<String>, UrlErro
     }
 }
 
+/// What the Settings window saves: the checked address, or the default when the box is empty.
+pub fn resolve_server_url(raw: Option<&str>) -> Result<String, UrlError> {
+    Ok(normalize_server_url(raw)?.unwrap_or_else(|| DEFAULT_SERVER_URL.to_string()))
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SettingsError {
     #[error("settings file {path}: {source}")]
@@ -141,12 +157,53 @@ mod tests {
     }
 
     #[test]
-    fn the_defaults_never_point_at_a_server_and_never_auto_record() {
+    fn the_defaults_point_at_bruhaos_and_never_auto_record() {
         let s = Settings::default();
-        assert_eq!(s.server_url, None);
+        assert_eq!(s.server_url.as_deref(), Some("https://os.bruhaos.com"));
+        assert!(validate_server_url(DEFAULT_SERVER_URL).is_ok());
         assert!(!s.meet_auto_start);
         assert!(s.upload_enabled);
         assert!(!s.consent_acknowledged);
+    }
+
+    fn read(json: &str) -> Settings {
+        let dir = temp_dir();
+        let path = dir.join("settings.json");
+        fs::write(&path, json).unwrap();
+        let loaded = load(&path).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        loaded
+    }
+
+    #[test]
+    fn a_file_with_no_address_or_a_stored_null_reads_as_the_default() {
+        assert_eq!(read("{}").server_url.as_deref(), Some(DEFAULT_SERVER_URL));
+        let older = read(r#"{"server_url":null,"meet_auto_start":true,"upload_enabled":true,"consent_acknowledged":true}"#);
+        assert_eq!(older.server_url.as_deref(), Some(DEFAULT_SERVER_URL));
+        assert!(older.meet_auto_start && older.consent_acknowledged, "the other values are kept");
+        assert_eq!(read(r#"{"server_url":"  "}"#).server_url.as_deref(), Some(DEFAULT_SERVER_URL));
+    }
+
+    #[test]
+    fn an_address_the_user_saved_is_kept() {
+        let s = read(r#"{"server_url":"http://os.localhost:3201"}"#);
+        assert_eq!(s.server_url.as_deref(), Some("http://os.localhost:3201"));
+        let dir = temp_dir();
+        let path = dir.join("settings.json");
+        save(&path, &Settings { server_url: Some("https://os.example.com".into()), ..Settings::default() }).unwrap();
+        assert_eq!(load(&path).unwrap().server_url.as_deref(), Some("https://os.example.com"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_empty_box_saves_the_default_and_a_typed_address_is_checked_and_kept() {
+        assert_eq!(resolve_server_url(None).as_deref(), Ok(DEFAULT_SERVER_URL));
+        assert_eq!(resolve_server_url(Some("   ")).as_deref(), Ok(DEFAULT_SERVER_URL));
+        assert_eq!(
+            resolve_server_url(Some("https://os.example.com/")).as_deref(),
+            Ok("https://os.example.com")
+        );
+        assert_eq!(resolve_server_url(Some("http://example.com")), Err(UrlError::NotHttps));
     }
 
     #[test]

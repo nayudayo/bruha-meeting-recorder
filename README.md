@@ -1,6 +1,6 @@
 # Bruha Recorder
 
-A small tray app that records your Google Meet calls on your own computer and sends the audio to bruhaOS. It saves two tracks, your mic and everything else you hear, plus a log of who spoke when. It doesn't transcribe anything. A person or another tool does that later, from the files.
+A small tray app that records your Google Meet calls on your own computer and sends the audio to bruhaOS. It saves two tracks on your computer, your mic and everything else you hear. bruhaOS gets one mixed file of both, plus a log of who spoke when. It doesn't transcribe anything. A person or another tool does that later, from the files.
 
 It has three parts:
 
@@ -70,10 +70,12 @@ The first time the app opens, you get one window, "Before you record".
 
 1. Tick "I will tell participants before recording". It's required. Until it's ticked, the app refuses to start any recording. You're responsible for telling everyone in the call. Under the Data Privacy Act, recordings of people's voices are personal data.
 2. Choose Meet auto-start, Off or On. It's Off by default. On means a recording starts when you join a Meet call. Off means you start it from the tray menu.
-3. Fill in the bruhaOS address and the recorder key. Both are optional here and neither has a default. Until both are set, recordings stay on your computer and wait.
+3. Fill in the recorder key. The bruhaOS address is already `https://os.bruhaos.com`, so you can leave it. Both are optional here. Until a key is set, recordings stay on your computer and wait.
 4. Click Continue.
 
-**The address.** It must be `https://`. `http://` is accepted only for `localhost`, `127.0.0.1` and hosts ending in `.localhost`.
+**The address.** It starts as `https://os.bruhaos.com` and you can change it. Empty the box and save to go back to that. It must be `https://`. `http://` is accepted only for `localhost`, `127.0.0.1` and hosts ending in `.localhost`.
+
+The first build had no default address on purpose, because production had no recordings tables yet. That is reversed: Nayu hit the empty-address trap on 2026-12-03 and asked for the preset. A settings file from an older build that stored no address reads as the default too.
 
 **The key.** Open the Recordings page in bruhaOS, click Connect a computer, give the computer a name and click Create. The key (it starts with `bos_rec_`) is shown once. Copy it into the app. You can't see it again, but you can revoke it from the same dialog and make a new one. Only the person who made a key can revoke it.
 
@@ -111,12 +113,20 @@ Each recording gets a folder on your Desktop, under Meeting Recordings, named by
 Desktop/Meeting Recordings/<date time title>/
   <base> - mic.ogg
   <base> - meeting.ogg          (a track past 40 MiB continues as "<base> - meeting part 2.ogg", and so on)
+  <base> - recording.ogg        both tracks mixed into one (past 40 MiB: "<base> - recording part 2.ogg")
+  <base> - recording.mixed-complete   a small marker: the mixed file is finished
   <base> - speakers.jsonl       who spoke when, one JSON line per event
   <base> - speakers.vtt         the same, as WebVTT cues with the name only
-  <base> - recording.json       the manifest: ids, times, pauses, warnings
+  <base> - recording.json       the manifest: ids, times, pauses, warnings, the mixed file
 ```
 
-`mic.ogg` is your voice. `meeting.ogg` is everyone else. The two speaker files exist only when the extension sent names.
+`mic.ogg` is your voice. `meeting.ogg` is everyone else. `recording.ogg` is both together, mono. The two speaker files exist only when the extension sent names. The folder may also hold a hidden `.mix.lock` file, which stops two mixes from running in one folder at once. It is safe to delete when the app is closed.
+
+**What goes to bruhaOS.** The mixed `recording.ogg`, the two speaker files and `recording.json`. The mic and meeting tracks stay on your computer. The marker is never sent.
+
+**When the mix runs.** The app mixes the two tracks when the upload starts, on its own thread, so the tray stays responsive. A recording found after a crash is mixed the same way. A finished mix is reused on a retry or a restart, but only when the marker says it is complete; a `recording.ogg` without its marker is made again. With "Upload after recording" Off, nothing is mixed.
+
+**If mixing fails.** The app uploads the mic and meeting tracks as before, writes the reason to the log (`mix_failed`) and shows "Couldn't mix the audio. Uploading the two tracks instead." A recording is never lost because of the mixer. `recorder-cli upload` does the same mix first and prints a line when it mixes or falls back.
 
 **Desktop sync.** If iCloud Drive's Desktop & Documents, or OneDrive's Desktop backup, is on, these files sync to the cloud too. They're audio of other people, so turn that off for the Desktop if you don't want them there.
 

@@ -259,6 +259,7 @@ fn recover(dir: &Path, manifest_path: &Path, mut manifest: RecordingManifest) ->
     };
     manifest.duration_ms = duration_ms;
     manifest.tracks = tracks;
+    manifest.mixed.clear();
     if dir.join(sidecar::jsonl_file(&base)).exists() {
         manifest.speaker_source = SpeakerSource::Captions;
     }
@@ -356,6 +357,7 @@ mod tests {
             duration_ms: 0,
             pauses,
             tracks: vec![],
+            mixed: vec![],
             speaker_source: SpeakerSource::None,
             warnings: vec![],
             status: ManifestStatus::Recording,
@@ -519,6 +521,52 @@ mod tests {
         manifest::write_atomic(&dir.join(naming::manifest_file(base)), &manifest).unwrap();
         assert!(scan(&root, &Logger::default()).is_empty());
         assert!(scan(&root.join("missing"), &Logger::default()).is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_recovered_recording_is_mixed_when_it_uploads() {
+        use recorder_core::mix::complete_parts;
+        use recorder_core::upload::{
+            RunOutcome, Timeouts, UploadEvent, UploadQueue, WorkerSettings, http_client, run_once_observed,
+        };
+
+        let root = temp_dir();
+        let base = "2026-12-01 14.30 Weekly sync";
+        let dir = root.join(base);
+        fs::create_dir_all(&dir).unwrap();
+        crashed_track(&dir, base, TrackKind::Mic, 200);
+        crashed_track(&dir, base, TrackKind::Meeting, 200);
+        let manifest_path = dir.join(naming::manifest_file(base));
+        manifest::write_atomic(&manifest_path, &recording_manifest("2026-12-01T14:30:00+08:00", vec![])).unwrap();
+        let recovered = scan(&root, &Logger::default());
+        assert_eq!(recovered.len(), 1);
+        assert!(recovered[0].manifest.mixed.is_empty(), "a recovered manifest names no mixed set yet");
+
+        // An address nothing listens on: the worker mixes first and then fails to connect.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let settings =
+            WorkerSettings { server_url: Some(format!("http://127.0.0.1:{port}")), key: Some("k".into()) };
+        let mut queue = UploadQueue::new(root.join("queue.json"));
+        queue.enqueue(recovered[0].manifest_path.clone());
+        let mut events = Vec::new();
+        let out = run_once_observed(
+            &mut queue,
+            &http_client(Timeouts::default()),
+            &settings,
+            std::time::SystemTime::now(),
+            &mut |_| {},
+            &mut |e| events.push(e),
+        );
+
+        assert!(matches!(out, RunOutcome::Failed(..)), "{out:?}");
+        assert!(matches!(events.as_slice(), [UploadEvent::Mixing(_)]), "{events:?}");
+        assert!(complete_parts(&dir, base).is_some(), "the recovered tracks were mixed");
+        let on_disk: RecordingManifest = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        assert_eq!(on_disk.mixed.len(), 1);
+        assert_eq!(on_disk.status, ManifestStatus::Interrupted);
         fs::remove_dir_all(&root).unwrap();
     }
 }

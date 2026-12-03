@@ -26,11 +26,14 @@ if (!insideTauri && import.meta.env.DEV)
 const LOCAL_HOST = /^(localhost|127\.0\.0\.1|[^/]+\.localhost)(:\d+)?$/i;
 const KEY_SHAPE = /^bos_rec_[A-Za-z0-9_-]{43}$/;
 
-// Dev only: ?mock=ready starts with an address, a key and a connected extension.
+// The address a fresh install starts with (the app's DEFAULT_SERVER_URL).
+const DEFAULT_SERVER_URL = "https://os.bruhaos.com";
+
+// Dev only: ?mock=ready starts with a key and a connected extension. The address is preset.
 function mockStart(): SettingsView {
   const ready = new URLSearchParams(location.search).get("mock") === "ready";
   return {
-    server_url: ready ? "https://os.bruhaos.com" : null,
+    server_url: DEFAULT_SERVER_URL,
     meet_auto_start: false,
     upload_enabled: true,
     consent_acknowledged: false,
@@ -78,7 +81,9 @@ export async function saveSettings(settings: Settings): Promise<void> {
   requireTauriOrDev();
   const error = mockUrlError(settings.server_url);
   if (error) throw error;
+  // An empty box saves the default again, as the app does.
   Object.assign(mockState(), settings, {
+    server_url: settings.server_url?.trim() || DEFAULT_SERVER_URL,
     consent_acknowledged: mockState().consent_acknowledged,
   });
 }

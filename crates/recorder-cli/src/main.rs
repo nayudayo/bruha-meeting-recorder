@@ -15,7 +15,7 @@ use recorder_core::naming::{self, TrackKind};
 use recorder_core::sidecar::{SpeakerFiles, SpeakerLog};
 use recorder_core::state::{ActiveMeets, Session, State, accept_speaker_event};
 use recorder_core::upload::{
-    self, ItemState, RunOutcome, Timeouts, UploadProgress, UploadQueue, WorkerSettings,
+    self, ItemState, RunOutcome, Timeouts, UploadEvent, UploadProgress, UploadQueue, WorkerSettings,
 };
 use std::time::SystemTime;
 use uuid::Uuid;
@@ -395,6 +395,7 @@ fn record(args: &RecordArgs) -> BoxResult<PathBuf> {
         duration_ms: 0,
         pauses: vec![],
         tracks: vec![],
+        mixed: vec![],
         speaker_source: SpeakerSource::None,
         warnings: bind_warning.into_iter().collect(),
         status: ManifestStatus::Recording,
@@ -567,6 +568,20 @@ fn file_line(seen: &mut usize, p: &UploadProgress) -> Option<String> {
     ))
 }
 
+/// What the worker says while it prepares the audio: the two tracks are mixed into one file before
+/// anything is sent, and a mix that fails sends the two tracks instead.
+fn event_line(event: &UploadEvent) -> String {
+    match event {
+        UploadEvent::Mixing(_) => "mixing the two tracks into one file".into(),
+        UploadEvent::MixFailed { error, .. } => {
+            format!("mix failed, sending the two tracks instead: {error}")
+        }
+        UploadEvent::MixWorkFolderLeft { path, .. } => {
+            format!("could not remove the mix work folder {}", path.display())
+        }
+    }
+}
+
 /// How long until a failed item is due again; `None` when it needs a manual retry (or is not failed).
 fn retry_wait(queue: &UploadQueue, id: Uuid) -> Option<Duration> {
     queue.items().iter().find(|i| i.id == id).and_then(|i| match &i.state {
@@ -601,8 +616,14 @@ fn upload_dir(args: &UploadArgs) -> BoxResult<bool> {
                 println!("{line}");
             }
         };
-        let outcome =
-            upload::run_once(&mut queue, &client, &settings, SystemTime::now(), &mut on_progress);
+        let outcome = upload::run_once_observed(
+            &mut queue,
+            &client,
+            &settings,
+            SystemTime::now(),
+            &mut on_progress,
+            &mut |event| println!("{}", event_line(&event)),
+        );
         if let (RunOutcome::Failed(_, reason), Some(wait)) = (&outcome, retry_wait(&queue, id)) {
             println!("retrying in {}s: {reason}", wait.as_secs());
             std::thread::sleep(wait);
@@ -879,6 +900,21 @@ mod tests {
             file_line(&mut seen, &place(2, 1_000_000)).as_deref(),
             Some("[2/3] sending (3.0 MB in total)")
         );
+    }
+
+    #[test]
+    fn upload_says_when_it_mixes_and_when_a_failed_mix_sends_the_two_tracks() {
+        assert_eq!(
+            event_line(&UploadEvent::Mixing(Uuid::nil())),
+            "mixing the two tracks into one file"
+        );
+        let failed = UploadEvent::MixFailed { recording: Uuid::nil(), error: "mic.ogg cannot be decoded".into() };
+        assert_eq!(
+            event_line(&failed),
+            "mix failed, sending the two tracks instead: mic.ogg cannot be decoded"
+        );
+        let left = UploadEvent::MixWorkFolderLeft { recording: Uuid::nil(), path: PathBuf::from("/x/.mix-1") };
+        assert!(event_line(&left).contains("/x/.mix-1"));
     }
 
     #[test]

@@ -68,6 +68,8 @@ pub enum Note {
     SaveIncomplete,
     ChromeClosed,
     Uploaded,
+    /// Once per recording: the two tracks could not be mixed, so they upload as they are.
+    MixFailed,
     /// Once per recording. `retrying` is false when the upload waits for the user.
     UploadFailed { retrying: bool },
 }
@@ -97,6 +99,7 @@ impl Note {
                 .into(),
             Note::ChromeClosed => "Chrome closed — recording stopped and saved.".into(),
             Note::Uploaded => "Uploaded to bruhaOS Recordings.".into(),
+            Note::MixFailed => "Couldn't mix the audio. Uploading the two tracks instead.".into(),
             Note::UploadFailed { retrying: true } => {
                 "Upload failed. Your files are safe on the Desktop. Retrying.".into()
             }
@@ -756,6 +759,7 @@ impl Engine {
             duration_ms: 0,
             pauses: vec![],
             tracks: vec![],
+            mixed: vec![],
             speaker_source: SpeakerSource::None,
             warnings: warning.into_iter().collect(),
             status: ManifestStatus::Recording,
@@ -1647,6 +1651,8 @@ mod tests {
     #[test]
     fn waiting_phase_names_what_is_missing() {
         let mut s = Settings::default();
+        assert_eq!(waiting_phase(&s, false), Some(UploadPhase::WaitingForKey), "the default address is set");
+        s.server_url = None;
         assert_eq!(waiting_phase(&s, false), Some(UploadPhase::WaitingForAddress));
         s.server_url = Some("https://os.example.com".into());
         assert_eq!(waiting_phase(&s, false), Some(UploadPhase::WaitingForKey));
@@ -1663,5 +1669,9 @@ mod tests {
             "Upload failed. Your files are safe on the Desktop. Retrying."
         );
         assert!(!Note::UploadFailed { retrying: false }.text().contains("Retrying"));
+        assert_eq!(
+            Note::MixFailed.text(),
+            "Couldn't mix the audio. Uploading the two tracks instead."
+        );
     }
 }

@@ -25,7 +25,7 @@ use tauri_plugin_notification::NotificationExt;
 use crate::engine::{DeviceSources, Engine, Logger, Note, Notifier, UploadProgress};
 use crate::ipc::{Bridge, ConnEvent, Reply};
 use crate::keystore::Keystore;
-use crate::settings::{Settings, normalize_server_url};
+use crate::settings::{Settings, resolve_server_url};
 use crate::tray::{MenuAction, Os, TrayController};
 use crate::uploader::{Snapshot, UploadEnv, Uploader, Wake};
 
@@ -284,7 +284,8 @@ fn save_settings(
     tray: State<'_, TraySlot>,
     settings: Settings,
 ) -> Result<(), String> {
-    let server_url = normalize_server_url(settings.server_url.as_deref()).map_err(|e| e.to_string())?;
+    let server_url =
+        Some(resolve_server_url(settings.server_url.as_deref()).map_err(|e| e.to_string())?);
     {
         let mut guard = lock(&shared);
         let consent = guard.engine.settings().consent_acknowledged;
