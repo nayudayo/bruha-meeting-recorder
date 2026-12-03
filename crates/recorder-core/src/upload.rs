@@ -1128,7 +1128,7 @@ fn upload_one(
     };
     let chosen = if manifest.mixed.is_empty() { AudioSet::Tracks } else { AudioSet::Mixed };
     if item.audio_set == Some(AudioSet::Mixed) && chosen == AudioSet::Tracks {
-        let reason = "The mixed file could not be made again — use Retry upload";
+        let reason = "Couldn't remake the mixed file, so this recording wasn't uploaded. It's still on your Desktop.";
         return fail(queue, id, permanent_attempts(started_with), reason, None, None);
     }
     let files = match files_on_disk(dir, &manifest) {
