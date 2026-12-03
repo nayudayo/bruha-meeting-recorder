@@ -34,6 +34,15 @@ scripts/docker-run.sh --audio -- cargo test -p capture --features mic,system
 
 `--audio` starts a PulseAudio null sink first, for the capture tests. The first run builds the image, which takes a while.
 
+**The transcription test with a real model.** `cargo test -p transcribe` runs the unit tests only. The test that transcribes a spoken clip with a real model is `#[ignore]`d because it needs two downloaded files. Fetch them first. The script checks each file against its pinned SHA256, skips a file that is already there with the right hash, and exits 1 on a mismatch:
+
+```
+node scripts/fetch-test-models.mjs tmp/models
+scripts/docker-run.sh -- env BRUHA_TEST_MODEL_DIR=/work/tmp/models cargo test -p transcribe --release --test real_model -- --ignored --nocapture --test-threads=1
+```
+
+The models are `ggml-small-q8_0.bin` (264 MB) and `ggml-silero-v6.2.0.bin` (885 KB). The clip is made at test time with espeak-ng and ffmpeg, which the Docker image has. No real meeting audio is used.
+
 The extension builds on the host with `pnpm`: `pnpm install`, then `pnpm --filter extension build` and `pnpm --filter extension test`.
 
 ## Install

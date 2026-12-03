@@ -20,6 +20,9 @@ pub const WHISPER_RATE: u32 = 16_000;
 const CHUNK_FRAMES: usize = 480;
 /// Samples decoded per step: two seconds, so cancel is checked often and memory stays flat.
 const DECODE_BLOCK: usize = 96_000;
+/// Flush passes in a row that may add no output (the start-up delay trim can swallow the first
+/// ones) before the resampler counts as stalled.
+const MAX_IDLE_FLUSH_PASSES: u32 = 16;
 
 fn resample_error(e: impl std::fmt::Display) -> TranscribeError {
     TranscribeError::Resample(e.to_string())
@@ -86,15 +89,37 @@ impl Down16k {
 
     /// Flushes with silence until every input sample has produced its output, then cuts the result
     /// to exactly the length the input implies.
-    fn finish(mut self) -> Result<Vec<f32>, TranscribeError> {
+    fn finish(self) -> Result<Vec<f32>, TranscribeError> {
+        self.flush_with(Self::silence_pass)
+    }
+
+    /// One flush step: a chunk of silence goes in, whatever the resampler can produce comes out.
+    fn silence_pass(&mut self) -> Result<(), TranscribeError> {
+        self.pending.extend_from_slice(&[0.0f32; CHUNK_FRAMES]);
+        self.drain_full_chunks()
+    }
+
+    /// Runs `pass` until the output is as long as the input implies, then cuts it to that length.
+    /// A run of passes that add no output is a stalled resampler and an error, never a hang.
+    fn flush_with(
+        mut self,
+        mut pass: impl FnMut(&mut Self) -> Result<(), TranscribeError>,
+    ) -> Result<Vec<f32>, TranscribeError> {
         let expected = (self.fed * u64::from(WHISPER_RATE)).div_ceil(u64::from(SAMPLE_RATE)) as usize;
-        let silence = vec![0.0f32; CHUNK_FRAMES];
+        let mut idle_passes = 0;
         while self.out.len() < expected {
             let before = self.out.len();
-            self.pending.extend_from_slice(&silence);
-            self.drain_full_chunks()?;
-            if self.out.len() == before && self.pending.len() > 8 * CHUNK_FRAMES {
-                return Err(resample_error("the resampler stopped producing samples"));
+            pass(&mut self)?;
+            if self.out.len() > before {
+                idle_passes = 0;
+                continue;
+            }
+            idle_passes += 1;
+            if idle_passes > MAX_IDLE_FLUSH_PASSES {
+                return Err(resample_error(format!(
+                    "the resampler stopped producing samples ({} of {expected} written)",
+                    self.out.len()
+                )));
             }
         }
         self.out.truncate(expected);
@@ -213,6 +238,41 @@ mod tests {
         let rms = energy(&pcm[8_000..24_000]).sqrt();
         assert!((rms - 0.4 / 2f32.sqrt()).abs() < 0.03, "rms {rms}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_stalled_resampler_is_an_error_after_a_bounded_number_of_passes() {
+        let mut down = Down16k::new().unwrap();
+        down.feed(&vec![0.1f32; 4_800]).unwrap();
+        let mut passes = 0u32;
+        let err = down
+            .flush_with(|_| {
+                passes += 1;
+                assert!(passes < 1_000, "the flush loop did not stop");
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(err, TranscribeError::Resample(ref m) if m.contains("stopped producing")), "{err}");
+        assert_eq!(passes, MAX_IDLE_FLUSH_PASSES + 1);
+    }
+
+    #[test]
+    fn a_pass_that_makes_progress_resets_the_stall_count() {
+        let mut down = Down16k::new().unwrap();
+        down.feed(&vec![0.1f32; 4_800]).unwrap();
+        let mut passes = 0u32;
+        let pcm = down
+            .flush_with(|d| {
+                passes += 1;
+                // Idle on most passes, then real silence flushes through.
+                if passes > MAX_IDLE_FLUSH_PASSES - 1 {
+                    d.silence_pass()
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap();
+        assert_eq!(pcm.len(), 1_600);
     }
 
     #[test]

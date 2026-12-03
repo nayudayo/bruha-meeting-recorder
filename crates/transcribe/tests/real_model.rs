@@ -2,11 +2,14 @@
 //! and the `espeak-ng` and `ffmpeg` programs, all of which the Docker build image has.
 //!
 //! ```text
-//! BRUHA_TEST_MODEL_DIR=/work/tmp/models scripts/docker-run.sh -- \
-//!     cargo test -p transcribe --release --test real_model -- --ignored --nocapture
+//! node scripts/fetch-test-models.mjs tmp/models
+//! scripts/docker-run.sh -- env BRUHA_TEST_MODEL_DIR=/work/tmp/models \
+//!     cargo test -p transcribe --release --test real_model -- --ignored --nocapture --test-threads=1
 //! ```
 //!
-//! `BRUHA_TEST_MODEL_DIR` holds `ggml-small-q8_0.bin` and `ggml-silero-v6.2.0.bin`.
+//! `scripts/fetch-test-models.mjs` downloads `ggml-small-q8_0.bin` and `ggml-silero-v6.2.0.bin`
+//! into the folder and checks their pinned SHA256. `BRUHA_TEST_MODEL_DIR` is that folder as the
+//! test sees it.
 //!
 //! The clip is self-made: eSpeak NG reads two Taglish sentences written for this test (no real
 //! meeting audio, no third-party recording), and ffmpeg turns that into the 48 kHz mono audio the
