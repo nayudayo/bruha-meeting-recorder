@@ -8,7 +8,7 @@ It has three parts:
 - **The Chrome extension**: sees you join or leave a Meet call and reads speaker names from Meet's captions.
 - **The native host** (`bruha-recorder-host`): a tiny helper Chrome starts so the extension can talk to the app. It ships inside the app.
 
-The bruhaOS side (Recordings page, recorder keys, upload API) lives in the bruhaOS repo, branch `feat/1175-recordings`.
+The bruhaOS side (Recordings page, recorder keys, upload API) lives in the bruhaOS repo, branches `feat/1175-recordings` and, for the mixed file, `feat/1175-mixed-recording`.
 
 ## Build
 
@@ -152,15 +152,15 @@ Every PC3 command here is the full `ssh` form, because that's how you reach PC3 
 **1. Start PC3's side.** It's the shared local stack (Supabase project `bruha-776`): the database on port 55322 and the Storage API on 55321.
 
 ```
-ssh -p 2222 nayu@100.68.143.122 'cd /Users/nayu/code/bruhaOS/.claude/worktrees/1175-recordings/web && BRUHA_LOCAL_STACK=1 bash scripts/local-stack.sh status'
+ssh -p 2222 nayu@100.68.143.122 'cd /Users/nayu/code/bruhaOS/.claude/worktrees/1175-mixed-recording/web && BRUHA_LOCAL_STACK=1 bash scripts/local-stack.sh status'
 ```
 
-If it isn't running, change `status` to `start`. Don't use `reset` unless you know nobody else is using the stack: it wipes the local database. The bruhaOS branch has to be at `bfa48d1` or newer, with migration 0032 applied and the `meeting-recordings` bucket in place.
+If it isn't running, change `status` to `start`. Don't use `reset` unless you know nobody else is using the stack: it wipes the local database. The bruhaOS branch is `feat/1175-mixed-recording`. It needs migrations 0032 and 0034 applied (0034 adds the `mixed` file kind) and the `meeting-recordings` bucket in place.
 
 Then start the staff dev server on port 3201, signed in as staff2 through the dev bypass:
 
 ```
-ssh -p 2222 nayu@100.68.143.122 'cd /Users/nayu/code/bruhaOS/.claude/worktrees/1175-recordings/web && DEV_AUTH_BYPASS_STAFF=staff2@example.test nohup pnpm exec next dev --hostname 127.0.0.1 --port 3201 > /tmp/bruhaos-3201.log 2>&1 < /dev/null &'
+ssh -p 2222 nayu@100.68.143.122 'cd /Users/nayu/code/bruhaOS/.claude/worktrees/1175-mixed-recording/web && DEV_AUTH_BYPASS_STAFF=staff2@example.test nohup pnpm exec next dev --hostname 127.0.0.1 --port 3201 > /tmp/bruhaos-3201.log 2>&1 < /dev/null &'
 ```
 
 Next allows one dev server per project folder, so there's no second server on 3202. The signed-out check below uses a host name outside `.localhost` instead.
@@ -186,7 +186,7 @@ The signed upload links point at `127.0.0.1:55321`, so that port has to reach PC
 
 **4. Point the app at it.** In Settings, set the bruhaOS address to `http://os.localhost:3201`. The app resolves `*.localhost` to `127.0.0.1` itself, and so does Chrome. Open `http://os.localhost:3201/recordings` in Chrome, click Connect a computer, and paste the new key into Settings.
 
-**5. Record.** Turn Meet auto-start On and captions on, then join a Meet call. Task 20 lists the five things to confirm: the recording starts within 5 seconds, pause and resume work from the tray, leaving the call saves the four kinds of file, the upload lands on the Recordings page, and at least three real Meet pages are saved into `extension/fixtures/`.
+**5. Record.** Turn Meet auto-start On and captions on, then join a Meet call. Task 20 lists the five things to confirm: the recording starts within 5 seconds, pause and resume work from the tray, leaving the call saves the mic and meeting tracks, the mixed file and the speaker files, the upload sends the mixed file, the speaker files and `recording.json` (not the two tracks), the Recordings row shows one Download, and at least three real Meet pages are saved into `extension/fixtures/`.
 
 For the signed-out check, on the Mac:
 
@@ -202,7 +202,7 @@ It should print `401`.
 ssh -p 2222 nayu@100.68.143.122 'cd /Users/nayu/code/bruha-meeting-recorder/.claude/worktrees/spoke-1175-meeting-recorder && node e2e/recordings-flow.mjs'
 ```
 
-It reads these variables if you need to change them: `BRUHAOS_WEB_DIR`, `BRUHA_SERVER`, `RECORDER_CLI`, `BRUHA_NO_BYPASS_ADDR` and `BRUHA_NO_BYPASS_HOST`. It prints each step and ends with `E2E PASS`. The flow also runs `recordingsSeed.mjs` in its default mode, and that mode deletes keys named `E2E %`. The Rust contract test uses its own five keys, so run the contract steps after the flow and not between them.
+It reads these variables if you need to change them: `BRUHAOS_WEB_DIR`, `BRUHA_SERVER`, `RECORDER_CLI`, `BRUHA_NO_BYPASS_ADDR` and `BRUHA_NO_BYPASS_HOST`. The app's default address is now `https://os.bruhaos.com`, but the flow always passes `--server` itself and refuses any server that isn't `os.localhost` or `127.0.0.1`. It prints each step and ends with `E2E PASS`. It checks that each row shows one Download and no Mic or Meeting file, that Names (VTT), Names (JSONL) and `recording.json` sit under More, and that the downloaded mixed file is the local one: the `OggS` magic, and Opus mono 48 kHz when `ffprobe` is on the host. The flow also runs `recordingsSeed.mjs` in its default mode, and that mode deletes keys named `E2E %`. The Rust contract test uses its own five keys, so run the contract steps after the flow and not between them.
 
 **The contract test (on PC3, over SSH).** It needs the stack and the 3201 server up, because it talks to the real upload API. Run it after the flow, not between the flow and the test. It takes three steps, and all three run on PC3: the seed needs the database on 55322, and the test needs the server on 3201.
 
@@ -217,7 +217,7 @@ ssh -p 2222 nayu@100.68.143.122 'mkdir -p /Users/nayu/code/bruha-meeting-recorde
 2. Seed five fresh keys into that file. The file holds keys.
 
 ```
-ssh -p 2222 nayu@100.68.143.122 'cd /Users/nayu/code/bruhaOS/.claude/worktrees/1175-recordings/web && node playwright/recordingsSeed.mjs --contract > /Users/nayu/code/bruha-meeting-recorder/.claude/worktrees/spoke-1175-meeting-recorder/tmp/contract.env'
+ssh -p 2222 nayu@100.68.143.122 'cd /Users/nayu/code/bruhaOS/.claude/worktrees/1175-mixed-recording/web && node playwright/recordingsSeed.mjs --contract > /Users/nayu/code/bruha-meeting-recorder/.claude/worktrees/spoke-1175-meeting-recorder/tmp/contract.env'
 ```
 
 3. Run the test. It reads the keys from the file named in `BRUHA_E2E_ENV_FILE`, so nothing is sourced into your shell. All five cases should pass.
@@ -243,7 +243,7 @@ Before you hand a build to anyone:
 1. All six CI jobs are green on the commit you're shipping.
 2. `cargo audit --deny warnings` passes. CI runs it on the Linux leg. The known "unmaintained" advisories are listed with reasons in `.cargo/audit.toml`: `chrono` (RUSTSEC-2026-0543) and `zbus_names`, `zvariant` and `zvariant_derive`. Anything else fails the build.
 3. `pnpm audit` has nothing open.
-4. The bruhaOS side is live. The hub applies migration 0032 first. That's the revised file with `recording_files.pending_since`, on `feat/1175-recordings` at `bfa48d1` or newer. Then the operator creates the private `meeting-recordings` bucket: 50 MB limit, allowed types `audio/ogg`, `text/vtt`, `application/x-ndjson` and `application/json`. That needs Nayu's yes. `RECORDINGS_UPLOADS` defaults to on.
+4. The bruhaOS side is live. The hub applies migration 0032 first. That's the revised file with `recording_files.pending_since`, on `feat/1175-recordings` at `bfa48d1` or newer. Then it applies migration 0034 (the `mixed` kind) from `feat/1175-mixed-recording`, after Nayu's yes, before that branch is deployed. Then the operator creates the private `meeting-recordings` bucket: 50 MB limit, allowed types `audio/ogg`, `text/vtt`, `application/x-ndjson` and `application/json`. That needs Nayu's yes. `RECORDINGS_UPLOADS` defaults to on.
 5. The installers are unsigned, so the release note says so and links the Install section.
 
 ## Known limits

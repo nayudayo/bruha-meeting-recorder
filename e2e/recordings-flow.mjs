@@ -8,7 +8,7 @@
 // (the page is open to staff2 through the bypass), and `cargo build -p recorder-cli`.
 // Optional environment:
 //   BRUHA_SERVER           default http://os.localhost:3201
-//   BRUHAOS_WEB_DIR        the bruhaOS web folder (default: the 1175 worktree)
+//   BRUHAOS_WEB_DIR        the bruhaOS web folder (default: the 1175-mixed-recording worktree)
 //   RECORDER_CLI           default <repo>/target/debug/recorder-cli
 //   BRUHA_NO_BYPASS_ADDR   host:port the signed-out check connects to (default 127.0.0.1:3201)
 //   BRUHA_NO_BYPASS_HOST   Host header it sends (default os.bruha.test). The dev bypass signs in every
@@ -28,7 +28,7 @@ const SERVER = (process.env.BRUHA_SERVER ?? "http://os.localhost:3201").replace(
 const SERVER_URL = new URL(SERVER);
 const LOOPBACK_ADDR = `127.0.0.1:${SERVER_URL.port}`;
 const WEB_DIR =
-  process.env.BRUHAOS_WEB_DIR ?? "/Users/nayu/code/bruhaOS/.claude/worktrees/1175-recordings/web";
+  process.env.BRUHAOS_WEB_DIR ?? "/Users/nayu/code/bruhaOS/.claude/worktrees/1175-mixed-recording/web";
 const CLI = process.env.RECORDER_CLI ?? path.join(repo, "target/debug/recorder-cli");
 const NO_BYPASS_ADDR = process.env.BRUHA_NO_BYPASS_ADDR ?? LOOPBACK_ADDR;
 const NO_BYPASS_HOST = process.env.BRUHA_NO_BYPASS_HOST ?? "os.bruha.test";
@@ -39,6 +39,10 @@ const EVENTS_FIXTURE = path.join(repo, "extension/fixtures/sample-events.jsonl")
 /** The fixture's `at` values are epoch milliseconds; `--events` wants milliseconds from the start. */
 const EVENT_TIME_SCALE = 100;
 const STEPS = 8;
+/** Titles carry the run, so rows an earlier run left behind never stand in for this run's rows. */
+const RUN = new Date().toISOString().slice(11, 19).replaceAll(":", "");
+const SYNC_TITLE = `E2E sync ${RUN}`;
+const MANUAL_TITLE = `E2E manual ${RUN}`;
 const READY_LINE = /^ready [0-9a-f-]{36}$/;
 
 let step = 0;
@@ -134,6 +138,36 @@ const sizeOf = (dir, suffix) => {
   return fs.statSync(path.join(dir, file)).size;
 };
 
+/** The mixed audio is one Ogg stream: the OggS magic, and (when ffprobe is on the host) Opus, mono, 48 kHz. */
+function checkMixedOgg(file) {
+  const head = Buffer.alloc(4);
+  const fd = fs.openSync(file, "r");
+  try {
+    fs.readSync(fd, head, 0, 4, 0);
+  } finally {
+    fs.closeSync(fd);
+  }
+  check(head.toString("latin1") === "OggS", `${file} does not start with OggS`);
+  const probe = spawnSync(
+    "ffprobe",
+    ["-v", "error", "-show_entries", "stream=codec_name,channels,sample_rate", "-of", "json", file],
+    { encoding: "utf8" },
+  );
+  if (probe.error?.code === "ENOENT") {
+    console.log("     ffprobe is not on this host: checked the OggS magic only");
+    return;
+  }
+  check(probe.status === 0, `ffprobe failed on ${file}:\n${probe.stderr}`);
+  const streams = JSON.parse(probe.stdout).streams ?? [];
+  check(streams.length === 1, `expected one audio stream, ffprobe saw ${streams.length}`);
+  const [s] = streams;
+  check(
+    s.codec_name === "opus" && Number(s.channels) === 1 && Number(s.sample_rate) === 48000,
+    `expected Opus mono 48000, ffprobe saw ${s.codec_name} ${s.channels}ch ${s.sample_rate}Hz`,
+  );
+  console.log("     ffprobe: opus, mono, 48000 Hz");
+}
+
 async function main() {
   guardLocal();
   check(fs.existsSync(CLI), `${CLI} is missing: run cargo build -p recorder-cli`);
@@ -167,7 +201,7 @@ async function main() {
     const syncDir = record(work, [
       "--synthetic", "6", "--pause-at", "2", "--resume-at", "3",
       "--events", rebasedEvents(path.join(work, "events.jsonl")),
-      "--title", "E2E sync",
+      "--title", SYNC_TITLE,
     ]);
     const syncFiles = names(syncDir);
     for (const suffix of [" - mic.ogg", " - meeting.ogg", " - speakers.vtt", " - speakers.jsonl", " - recording.json"]) {
@@ -176,9 +210,16 @@ async function main() {
     const synced = uploadFolder(syncDir, key);
     show(synced);
     check(READY_LINE.test(synced.last), `expected "ready <id>", got "${synced.last}"`);
+    // The upload mixes the two tracks first; the tracks stay on disk, the mixed file and its marker join them.
+    const syncedFiles = names(syncDir);
+    for (const suffix of [" - mic.ogg", " - meeting.ogg", " - recording.ogg", " - recording.mixed-complete"]) {
+      check(syncedFiles.some((n) => n.endsWith(suffix)), `after upload the folder has no ${suffix}: ${syncedFiles}`);
+    }
+    check(synced.text.includes("mixing the two tracks into one file"), `the upload did not say it mixed:\n${synced.text}`);
+    check(!synced.text.includes("mix failed"), `the mix fell back to two tracks:\n${synced.text}`);
 
     say("Record 3 s with no events, check it has no speaker files, upload");
-    const manualDir = record(work, ["--synthetic", "3", "--title", "E2E manual"]);
+    const manualDir = record(work, ["--synthetic", "3", "--title", MANUAL_TITLE]);
     check(
       !names(manualDir).some((n) => n.includes("speakers")),
       `the manual recording has speaker files: ${names(manualDir)}`,
@@ -187,34 +228,51 @@ async function main() {
     show(manual);
     check(READY_LINE.test(manual.last), `expected "ready <id>", got "${manual.last}"`);
 
-    say("Reload /recordings: both rows with their downloads; Mic downloads the same bytes");
+    say("Reload /recordings: one Download per row, no Mic or Meeting; the mixed file is the local mix");
     await page.goto("/recordings");
     const row = (title) => page.getByTestId("recording-row").filter({ hasText: title }).first();
-    const syncRow = row("E2E sync");
+    const syncRow = row(SYNC_TITLE);
     await syncRow.waitFor();
-    for (const id of ["download-mic", "download-meeting", "download-vtt"]) {
-      check((await syncRow.getByTestId(id).count()) === 1, `E2E sync has no ${id}`);
-    }
-    const manualRow = row("E2E manual");
+    const manualRow = row(MANUAL_TITLE);
     await manualRow.waitFor();
-    check((await manualRow.getByTestId("download-mic").count()) === 1, "E2E manual has no Mic");
-    check((await manualRow.getByTestId("download-meeting").count()) === 1, "E2E manual has no Meeting");
-    check((await manualRow.getByTestId("download-vtt").count()) === 0, "E2E manual has a Names button");
-    check((await manualRow.textContent())?.includes("no speaker names"), "E2E manual lacks 'no speaker names'");
-    const micHref = await syncRow.getByTestId("download-mic").getAttribute("href");
-    check(micHref?.startsWith("/recording-files/"), `unexpected Mic link ${micHref}`);
+    // The set is mixed + speakers + manifest. A recording the page lists with a mixed file shows one
+    // Download; a stray mic or meeting row would appear as its own pill or under More.
+    for (const [title, r] of [[SYNC_TITLE, syncRow], [MANUAL_TITLE, manualRow]]) {
+      check((await r.getByTestId("download-mixed").count()) === 1, `${title} has no single Download`);
+      check((await r.getByTestId("download-mic").count()) === 0, `${title} has a Mic pill`);
+      check((await r.getByTestId("download-meeting").count()) === 0, `${title} has a Meeting pill`);
+      await r.getByTestId("recording-more").click();
+      const links = await page.getByRole("link", { name: new RegExp(`^Download ${title}: `) }).allTextContents();
+      // The row's own Download chip carries the same name prefix; the More items never start with "Download".
+      const items = links.map((t) => t.trim()).filter((t) => !t.startsWith("Download"));
+      const moreText = items.join(" | ");
+      check(items.length > 0, `${title}: the More menu listed no files`);
+      check(!items.some((t) => /^(Mic|Meeting)/.test(t)), `${title} lists a mic or meeting file under More: ${moreText}`);
+      check(moreText.includes("recording.json"), `${title} has no recording.json under More: ${moreText}`);
+      const hasNames = moreText.includes("Names (VTT)") && moreText.includes("Names (JSONL)");
+      check(
+        title === SYNC_TITLE ? hasNames : !moreText.includes("Names"),
+        `${title} has the wrong names files under More: ${moreText}`,
+      );
+      console.log(`     ${title}: Download + More [${moreText}]`);
+      await page.keyboard.press("Escape");
+    }
+    check((await manualRow.textContent())?.includes("no speaker names"), `${MANUAL_TITLE} lacks 'no speaker names'`);
+    const mixedHref = await syncRow.getByTestId("download-mixed").getAttribute("href");
+    check(mixedHref?.startsWith("/recording-files/"), `unexpected Download link ${mixedHref}`);
     // The browser follows the 303 to Storage; Node's own DNS cannot resolve *.localhost, so a click is the way.
     const [download] = await Promise.all([
       page.waitForEvent("download"),
-      syncRow.getByTestId("download-mic").click(),
+      syncRow.getByTestId("download-mixed").click(),
     ]);
-    const saved = path.join(work, "downloaded-mic.ogg");
+    const saved = path.join(work, "downloaded-mixed.ogg");
     await download.saveAs(saved);
-    check(download.suggestedFilename().endsWith(".ogg"), `Mic is named ${download.suggestedFilename()}`);
+    check(download.suggestedFilename().endsWith(".ogg"), `Download is named ${download.suggestedFilename()}`);
     const bytes = fs.statSync(saved).size;
-    const local = sizeOf(syncDir, " - mic.ogg");
-    check(bytes === local, `Mic downloaded ${bytes} bytes, the local file is ${local}`);
-    console.log(`     Mic: ${bytes} bytes downloaded = ${local} bytes on disk`);
+    const local = sizeOf(syncDir, " - recording.ogg");
+    check(bytes === local, `Download gave ${bytes} bytes, the local mixed file is ${local}`);
+    console.log(`     Download: ${bytes} bytes downloaded = ${local} bytes on disk`);
+    checkMixedOgg(saved);
 
     say("Signed out, the same file URL answers 401; signed in as staff2 it redirects (303)");
     // `os.bruha.test` is a second os host outside `.localhost` (web/src/shared/hosts.ts:25), so the app
@@ -226,15 +284,15 @@ async function main() {
       page401.status >= 300 && page401.status < 400 && /login/i.test(page401.location ?? ""),
       `signed out, /recordings answered ${page401.status} ${page401.location}; expected a redirect to sign-in`,
     );
-    const denied = await rawFetch(NO_BYPASS_ADDR, NO_BYPASS_HOST, micHref);
+    const denied = await rawFetch(NO_BYPASS_ADDR, NO_BYPASS_HOST, mixedHref);
     const signedOut = denied.status;
-    check(signedOut === 401, `signed out, Mic answered ${signedOut}, not 401`);
+    check(signedOut === 401, `signed out, Download answered ${signedOut}, not 401`);
     check(
       denied.body === "Sign in to download recordings.",
       `the 401 is not the download route's own answer: "${denied.body.slice(0, 80)}"`,
     );
-    const signedIn = await rawGet(LOOPBACK_ADDR, SERVER_URL.host, micHref);
-    check(signedIn === 303, `signed in, Mic answered ${signedIn}, not 303`);
+    const signedIn = await rawGet(LOOPBACK_ADDR, SERVER_URL.host, mixedHref);
+    check(signedIn === 303, `signed in, Download answered ${signedIn}, not 303`);
     console.log(`     signed out ${signedOut} (Host ${NO_BYPASS_HOST}), signed in ${signedIn}`);
 
     say("Another staff member's recording shows no Delete to staff2");
@@ -249,17 +307,17 @@ async function main() {
     );
     check((await syncRow.getByTestId("recording-menu").count()) === 1, "staff2 has no menu on their own recording");
 
-    say("Delete E2E manual: the row leaves and its file answers 404");
+    say("Delete the manual recording: the row leaves and its file answers 404");
     const manualId = await manualRow.getAttribute("data-recording-id");
-    const manualMic = await manualRow.getByTestId("download-mic").getAttribute("href");
+    const manualMixed = await manualRow.getByTestId("download-mixed").getAttribute("href");
     await manualRow.getByTestId("recording-menu").click();
     await page.getByTestId("recording-delete").click();
     await page.getByTestId("delete-confirm").click();
     await page
       .locator(`[data-testid="recording-row"][data-recording-id="${manualId}"]`)
       .waitFor({ state: "detached" });
-    const gone = await rawGet(LOOPBACK_ADDR, SERVER_URL.host, manualMic);
-    check(gone === 404, `the deleted recording's Mic answered ${gone}, not 404`);
+    const gone = await rawGet(LOOPBACK_ADDR, SERVER_URL.host, manualMixed);
+    check(gone === 404, `the deleted recording's Download answered ${gone}, not 404`);
 
     say("Revoke the key: the next upload says to replace it");
     await page.getByTestId("recordings-connect").click();
