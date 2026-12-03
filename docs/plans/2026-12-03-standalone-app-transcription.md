@@ -221,7 +221,7 @@ Speed labels show measured real-time factors only. Until a Mac and Windows measu
 
 ## Task 3: Model catalogue and downloader
 **Repo:** recorder.
-**Files:** `app/src-tauri/src/models.rs` (new), `app/src-tauri/src/lib.rs` (commands), `Cargo.toml` (only an already-used HTTP client, i.e. reqwest rustls, plus sha2), tests.
+**Files:** `app/src-tauri/src/models.rs` (new), `app/src-tauri/src/lib.rs` (commands), `Cargo.toml` (only an already-used HTTP client, i.e. reqwest rustls, plus sha2; amended after review: also `fs4` pinned for portable free-disk space, since std has none), tests.
 **Produces:**
 - A static catalogue. Each entry has: id, label, use, url, sha256 (full value, fetched from the HF API at task time and pinned), size bytes, license, Tagalog WER and its source, and `needs: [silero]`.
 - Commands: `models_list` (catalogue + installed + measured RTF), `model_download(id)` (with progress events), `model_cancel(id)`, `model_delete(id)`, `model_set_default(use, id)`.
