@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use crate::manifest::{self, MixedEntry, RecordingManifest, Source};
 use crate::mix::{self, MixError, MixOutcome};
-use crate::naming::{TrackKind, manifest_file};
+use crate::naming::{TrackKind, manifest_file, server_id_file};
 use crate::sidecar::{jsonl_file, vtt_file};
 use crate::{Error, Result};
 
@@ -62,6 +62,14 @@ const MSG_BAD_ANSWER: &str = "bruhaOS answered in a form this app does not under
 const MSG_FILE_CHANGED: &str = "A file changed on disk while it was uploading";
 const MSG_DEADLINE: &str = "Gave up after 6 hours of trying — use Retry upload";
 const MSG_NO_END: &str = "The recording was never finished (recording.json has no end time)";
+pub const MSG_NOT_ON_SERVER: &str =
+    "bruhaOS has no such recording for this key — the transcript stays on this computer";
+pub const MSG_TOO_MANY_TRANSCRIPTS: &str =
+    "This recording already has 20 transcripts on bruhaOS — the new one stays on this computer";
+pub const MSG_TRANSCRIPT_TOO_LARGE: &str = "The transcript is too large for bruhaOS";
+/// What the Library shows for a recording that has no server id (uploaded by an older app, or not
+/// uploaded at all).
+pub const MSG_TRANSCRIPT_LOCAL: &str = "Transcript saved on this computer";
 
 // ---------------------------------------------------------------------------------------------
 // Backoff
@@ -117,6 +125,8 @@ pub enum Op {
     Put,
     Confirm,
     Complete,
+    /// `POST api/recordings/{id}/files`: add a transcript to an uploaded recording.
+    Append,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,6 +175,17 @@ pub fn classify(op: Op, status: u16, body: &str) -> Outcome {
                 Some(field) => format!("bruhaOS refused the recording ({field})"),
                 None => "bruhaOS refused the recording".into(),
             }),
+            // The route answers 404 for a missing recording and for another person's alike.
+            (Op::Append, 404) => Outcome::Permanent(MSG_NOT_ON_SERVER.into()),
+            (Op::Append, 409) if mentions(body, &["too_many_versions"]) => {
+                Outcome::Permanent(MSG_TOO_MANY_TRANSCRIPTS.into())
+            }
+            (Op::Append, 413) => Outcome::Permanent(ERR_DAILY_LIMIT.into()),
+            (Op::Append, 400) => Outcome::Permanent(match refused_field(body).as_deref() {
+                Some("sizeBytes") => MSG_TRANSCRIPT_TOO_LARGE.into(),
+                Some(field) => format!("bruhaOS refused the transcript ({field})"),
+                None => "bruhaOS refused the transcript".into(),
+            }),
             (Op::Confirm, 409) if mentions(body, &["size_mismatch", "missing"]) => {
                 Outcome::RefreshUrls
             }
@@ -199,6 +220,7 @@ impl FileOnDisk {
             "speakers_vtt" => "text/vtt",
             "speakers_jsonl" => "application/x-ndjson",
             "manifest" => "application/json",
+            "transcript" => "text/vtt",
             _ => "audio/ogg",
         }
     }
@@ -322,6 +344,35 @@ pub enum UploadEvent {
     /// The mic track was missing or cut off. The mix is whole (the mic is silence from the cut),
     /// so the upload carries on with it; this is for the log.
     MicTrackDamaged { recording: Uuid, issue: String },
+    /// bruhaOS created the recording but its id could not be written beside it, so a transcript
+    /// of this recording will not upload.
+    ServerIdNotSaved { recording: Uuid, error: String },
+}
+
+/// The id bruhaOS gave the recording of `base`, written after the first `create` succeeds. It sits
+/// in a file of its own (not in `recording.json`, which is uploaded and must not change under the
+/// upload). The write is atomic.
+pub fn save_server_id(dir: &Path, base: &str, id: Uuid) -> Result<()> {
+    use std::io::Write;
+    let target = dir.join(server_id_file(base));
+    let temp = dir.join(format!(".{}.{}.tmp", server_id_file(base), Uuid::new_v4()));
+    let json = serde_json::to_vec(&json!({ "recording_id": id }))?;
+    let mut out = fs::File::create(&temp).map_err(|e| Error::io(&temp, e))?;
+    out.write_all(&json).map_err(|e| Error::io(&temp, e))?;
+    out.sync_all().map_err(|e| Error::io(&temp, e))?;
+    drop(out);
+    fs::rename(&temp, &target).map_err(|e| {
+        let _ = fs::remove_file(&temp);
+        Error::io(&target, e)
+    })
+}
+
+/// The server's id for the recording of `base`, or `None` when the file is missing or unreadable
+/// (a recording uploaded by an older app, or never uploaded).
+pub fn read_server_id(dir: &Path, base: &str) -> Option<Uuid> {
+    let bytes = fs::read(dir.join(server_id_file(base))).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    value.get("recording_id")?.as_str()?.parse().ok()
 }
 
 /// What turns the two tracks into the mixed file. [`mix::mix_tracks`] outside tests.
@@ -522,6 +573,27 @@ pub struct QueueItem {
     /// server. Empty in a queue file from before this field, and until the first try.
     #[serde(default)]
     pub audio_set: Option<AudioSet>,
+    /// What the item uploads. A queue file from before transcripts has none: a recording.
+    #[serde(default)]
+    pub job: ItemJob,
+}
+
+/// What a queue item uploads. `manifest_path` always names the recording's `recording.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ItemJob {
+    /// The recording itself: `create → PUT → confirm → complete`.
+    #[default]
+    Recording,
+    /// A transcript of an uploaded recording: `append → PUT → confirm`. `filename` is the VTT in
+    /// the recording's folder; a re-transcribe overwrites that file, and the next try sends the
+    /// current one.
+    Transcript { server_recording_id: Uuid, filename: String },
+}
+
+impl QueueItem {
+    pub fn is_transcript(&self) -> bool {
+        matches!(self.job, ItemJob::Transcript { .. })
+    }
 }
 
 /// Which audio goes to the server for one recording.
@@ -578,7 +650,7 @@ impl UploadQueue {
     /// Adds a finished recording. The same manifest is never queued twice. The item id is the
     /// recording's own id when the manifest can be read.
     pub fn enqueue(&mut self, manifest_path: PathBuf) {
-        if self.items.iter().any(|i| i.manifest_path == manifest_path) {
+        if self.items.iter().any(|i| i.manifest_path == manifest_path && !i.is_transcript()) {
             return;
         }
         let id = read_manifest(&manifest_path)
@@ -590,7 +662,37 @@ impl UploadQueue {
             started_at: None,
             failed_file: None,
             audio_set: None,
+            job: ItemJob::Recording,
         });
+    }
+
+    /// Adds the upload of a transcript VTT (`filename`, in the recording's folder) to the recording
+    /// `server_recording_id` on bruhaOS. A transcript of this recording that has not gone up yet
+    /// (queued, or failed and waiting) is replaced by this one, so a re-transcribe sends only the
+    /// newest; one that is uploading or done stays, and this one follows it (the server keeps the
+    /// newest version it confirms). Returns the new item's id.
+    pub fn enqueue_transcript(
+        &mut self,
+        manifest_path: PathBuf,
+        server_recording_id: Uuid,
+        filename: String,
+    ) -> Uuid {
+        self.items.retain(|i| {
+            !(i.manifest_path == manifest_path
+                && i.is_transcript()
+                && matches!(i.state, ItemState::Queued | ItemState::Failed { .. }))
+        });
+        let id = Uuid::new_v4();
+        self.items.push(QueueItem {
+            id,
+            manifest_path,
+            state: ItemState::Queued,
+            started_at: None,
+            failed_file: None,
+            audio_set: None,
+            job: ItemJob::Transcript { server_recording_id, filename },
+        });
+        id
     }
 
     fn with_item(&mut self, id: Uuid, change: impl FnOnce(&mut QueueItem)) {
@@ -976,6 +1078,7 @@ struct Ctx<'a> {
     base: &'a Url,
     key: &'a str,
     id: Uuid,
+    dir: &'a Path,
     manifest: &'a RecordingManifest,
     files: &'a [FileOnDisk],
 }
@@ -1066,6 +1169,7 @@ fn run_cycle(
     ctx: &Ctx,
     attempt: u32,
     progress: &mut dyn FnMut(UploadProgress),
+    events: &mut dyn FnMut(UploadEvent),
     hooks: &mut Hooks,
     at: &mut Option<&'static str>,
 ) -> std::result::Result<(), Stop> {
@@ -1076,6 +1180,15 @@ fn run_cycle(
             reason: MSG_BAD_ANSWER.into(),
             retry_after: None,
         })?;
+    // Saved now, not at the end: the id exists on the server from this answer on. It is a file of
+    // its own, so the `recording.json` that is about to be uploaded does not change.
+    if let Some(base) = ctx.manifest.tracks.first().and_then(|t| base_of_track(&t.filename)) {
+        if read_server_id(ctx.dir, base) != Some(created.recording_id) {
+            if let Err(e) = save_server_id(ctx.dir, base, created.recording_id) {
+                events(UploadEvent::ServerIdNotSaved { recording: ctx.id, error: e.to_string() });
+            }
+        }
+    }
 
     let mut todo = Vec::new();
     for target in &created.uploads {
@@ -1097,6 +1210,49 @@ fn run_cycle(
     *at = None;
     exchange(Op::Complete, ctx.api(&format!("api/recordings/{}/complete", created.recording_id)))?;
     Ok(())
+}
+
+/// One `append → PUT → confirm` pass for the transcript in `ctx.files[0]`. Asking again for a
+/// transcript the server already holds is safe: an unfinished row of the same size is reused, and a
+/// finished one answers with nothing left to send.
+fn append_cycle(
+    ctx: &Ctx,
+    server_id: Uuid,
+    attempt: u32,
+    progress: &mut dyn FnMut(UploadProgress),
+    hooks: &mut Hooks,
+    at: &mut Option<&'static str>,
+) -> std::result::Result<(), Stop> {
+    let file = &ctx.files[0];
+    let body = json!({
+        "kind": file.kind,
+        "filename": file.filename,
+        "sizeBytes": file.size_bytes,
+        "contentType": file.content_type(),
+    });
+    let request = ctx.api(&format!("api/recordings/{server_id}/files")).json(&body);
+    let answer = exchange(Op::Append, request)?;
+    let created: Created = serde_json::from_str(&answer)
+        .map_err(|_| Stop::Retry { reason: MSG_BAD_ANSWER.into(), retry_after: None })?;
+    match created.uploads.as_slice() {
+        [] => Ok(()),
+        [target] if target.kind == file.kind && target.part >= 1 => {
+            let place = Place {
+                recording: ctx.id,
+                index: 1,
+                count: 1,
+                before: 0,
+                total: file.size_bytes,
+            };
+            *at = Some(file.kind);
+            put_file(ctx, target, file, attempt, &place, progress, hooks)?;
+            let confirm = format!("api/recordings/{server_id}/files/{}/confirm", target.file_id);
+            exchange(Op::Confirm, ctx.api(&confirm))?;
+            *at = None;
+            Ok(())
+        }
+        _ => Err(Stop::Failed(MSG_BAD_ANSWER.into())),
+    }
 }
 
 /// Saves the queue after a final state. A queue that cannot be saved is reported as its own
@@ -1143,6 +1299,9 @@ fn upload_one(
         ItemState::Failed { attempts, .. } => *attempts,
         _ => 0,
     };
+    if let ItemJob::Transcript { server_recording_id, filename } = item.job.clone() {
+        return append_one(queue, &item, (server_recording_id, &filename), env, now, progress, hooks);
+    }
     let manifest = match read_manifest(&item.manifest_path) {
         Ok(m) => m,
         Err(Error::Io { path, .. }) => {
@@ -1175,7 +1334,70 @@ fn upload_one(
         }
     };
     let (client, base, key) = env;
-    let ctx = Ctx { client, base, key, id, manifest: &manifest, files: &files };
+    let ctx = Ctx { client, base, key, id, dir, manifest: &manifest, files: &files };
+    let on_start = |queue: &mut UploadQueue| {
+        if item.audio_set.is_none() {
+            // Written before the first create, so a restart cannot choose again. A save that
+            // fails is reported when the try ends (`settle` saves again).
+            queue.set_audio_set(id, chosen);
+            let _ = queue.save();
+        }
+    };
+    drive(queue, &item, now, started_with, on_start, |attempts, at| {
+        run_cycle(&ctx, attempts, progress, events, hooks, at)
+    })
+}
+
+/// The `append → PUT → confirm` upload of one transcript. The same retries, backoff, deadline and
+/// failure rules as a recording ([`drive`]); no `complete` call, because the recording is already
+/// ready and a `complete` while the new transcript is pending would answer "incomplete".
+fn append_one(
+    queue: &mut UploadQueue,
+    item: &QueueItem,
+    (server_id, filename): (Uuid, &str),
+    env: (&Client, &Url, &str),
+    now: SystemTime,
+    progress: &mut dyn FnMut(UploadProgress),
+    hooks: &mut Hooks,
+) -> RunOutcome {
+    let id = item.id;
+    let started_with = match &item.state {
+        ItemState::Failed { attempts, .. } => *attempts,
+        _ => 0,
+    };
+    let manifest = match read_manifest(&item.manifest_path) {
+        Ok(m) => m,
+        Err(e) => {
+            let detail = format!("{ERR_FILE_MISSING}: recording.json ({e})");
+            return fail(queue, id, started_with, ERR_FILE_MISSING, None, Some(detail));
+        }
+    };
+    let dir = item.manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let Some(file) = stat(dir, filename, "transcript", 1).filter(|f| f.size_bytes > 0) else {
+        let detail = format!("{ERR_FILE_MISSING}: {filename}");
+        return fail(queue, id, started_with, ERR_FILE_MISSING, None, Some(detail));
+    };
+    let files = [file];
+    let (client, base, key) = env;
+    let ctx = Ctx { client, base, key, id, dir, manifest: &manifest, files: &files };
+    drive(queue, item, now, started_with, |_| {}, |attempts, at| {
+        append_cycle(&ctx, server_id, attempts, progress, hooks, at)
+    })
+}
+
+/// Runs `cycle` until it succeeds or stops for good, applying the retry rules every upload shares:
+/// refreshed URLs, backoff with jitter, the 8-attempt cap, the 6 hour deadline, and what each kind
+/// of stop means for the queue item. `on_start` runs once the deadline check has passed, before
+/// the first try.
+fn drive(
+    queue: &mut UploadQueue,
+    item: &QueueItem,
+    now: SystemTime,
+    started_with: u32,
+    on_start: impl FnOnce(&mut UploadQueue),
+    mut cycle: impl FnMut(u32, &mut Option<&'static str>) -> std::result::Result<(), Stop>,
+) -> RunOutcome {
+    let id = item.id;
     let mut attempts = started_with;
     let mut rng = SystemRng::new();
     let began = item.started_at.unwrap_or_else(|| now.max(SystemTime::now()));
@@ -1184,18 +1406,13 @@ fn upload_one(
         return fail(queue, id, started_with, MSG_DEADLINE, None, None);
     }
     queue.set_started_at(id, Some(began));
-    if item.audio_set.is_none() {
-        // Written before the first create, so a restart cannot choose again. A save that fails
-        // is reported when the try ends (`settle` saves again).
-        queue.set_audio_set(id, chosen);
-        let _ = queue.save();
-    }
+    on_start(queue);
     loop {
         queue.mark(id, ItemState::Uploading);
         let mut at = None;
-        let cycle = run_cycle(&ctx, attempts, progress, hooks, &mut at);
-        queue.set_failed_file(id, if cycle.is_err() { at } else { None });
-        match cycle {
+        let result = cycle(attempts, &mut at);
+        queue.set_failed_file(id, if result.is_err() { at } else { None });
+        match result {
             Ok(()) => return settle(queue, id, ItemState::Done, RunOutcome::Uploaded(id)),
             Err(Stop::Refresh) => {
                 attempts += 1;

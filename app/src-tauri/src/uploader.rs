@@ -59,6 +59,12 @@ fn on_upload_event(env: &dyn UploadEnv, noted: &MixNotices, event: UploadEvent) 
         UploadEvent::MicTrackDamaged { recording, issue } => log.warn(&format!(
             "mic_track_damaged recording={recording} the mix has silence for the rest of the mic: {issue}"
         )),
+        UploadEvent::ServerIdNotSaved { recording, error } => {
+            log.error(&format!(
+                "server_id_not_saved recording={recording} a transcript of it will stay on this computer: {error}"
+            ));
+            env.count("server_id_save_failures", 1);
+        }
     }
 }
 
@@ -71,6 +77,9 @@ pub enum Wake {
     Retry,
     /// The Settings window saved a new key: queue the recordings the old one failed.
     KeyChanged,
+    /// A transcript was written for a recording bruhaOS already holds: queue its VTT (`filename`,
+    /// in the recording's folder) for upload to `server_recording_id`.
+    Transcript { manifest_path: PathBuf, server_recording_id: Uuid, filename: String },
 }
 
 /// The settings the worker reads from the app each tick.
@@ -176,7 +185,10 @@ impl Uploader {
     fn title(&mut self, item: &QueueItem) -> String {
         self.titles
             .entry(item.id)
-            .or_insert_with(|| title_from(&item.manifest_path))
+            .or_insert_with(|| {
+                let title = title_from(&item.manifest_path);
+                if item.is_transcript() { format!("{title} (transcript)") } else { title }
+            })
             .clone()
     }
 
@@ -232,6 +244,10 @@ impl Uploader {
                 self.key_cache = None;
                 let n = self.queue.retry_failed_with(ERR_KEY_REJECTED);
                 log.info(&format!("a new key was saved: {n} recording(s) queued again"));
+            }
+            Wake::Transcript { manifest_path, server_recording_id, filename } => {
+                log.info(&format!("queued transcript {filename} of {server_recording_id} for upload"));
+                self.queue.enqueue_transcript(manifest_path, server_recording_id, filename);
             }
         }
         self.save(log);
@@ -335,6 +351,10 @@ impl Uploader {
         env.show(self.status(waiting, now));
     }
 
+    fn is_transcript(&self, id: Uuid) -> bool {
+        self.queue.items().iter().any(|i| i.id == id && i.is_transcript())
+    }
+
     fn report(
         &mut self,
         env: &dyn UploadEnv,
@@ -355,15 +375,22 @@ impl Uploader {
             }
             RunOutcome::Uploaded(id) => {
                 self.save_failed = None;
-                log.info(&format!("uploaded recording {id}"));
                 self.announced.remove(&id);
+                if self.is_transcript(id) {
+                    // The user asked for the transcript; the file arriving needs no desktop notice.
+                    log.info(&format!("uploaded transcript {id}"));
+                    env.count("transcript_uploads", 1);
+                    return;
+                }
+                log.info(&format!("uploaded recording {id}"));
                 env.count("upload_attempts.uploaded", 1);
                 env.count("upload_bytes", bytes);
                 env.notify(Note::Uploaded);
             }
             RunOutcome::Failed(id, why) => {
                 self.save_failed = None;
-                env.count("upload_attempts.failed", 1);
+                let transcript = self.is_transcript(id);
+                env.count(if transcript { "transcript_upload_failures" } else { "upload_attempts.failed" }, 1);
                 let item = self.queue.items().iter().find(|i| i.id == id).cloned();
                 let (attempts, retry_at) = match item.as_ref().map(|i| &i.state) {
                     Some(ItemState::Failed { attempts, next_at, .. }) => (*attempts, *next_at),
@@ -378,7 +405,8 @@ impl Uploader {
                 } else {
                     log.warn(&format!("upload of recording {id} failed, will retry: {why}"));
                 }
-                if self.announced.insert(id) {
+                // A failed transcript shows in the tray line and the Library, not as a desktop notice.
+                if !transcript && self.announced.insert(id) {
                     env.notify(Note::UploadFailed { retrying: retry_at.is_some() });
                 }
             }
@@ -713,6 +741,34 @@ mod tests {
         u.tick(&env, at);
         assert_eq!(env.notes.lock().unwrap().len(), 1);
         assert_eq!(env.counts.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_transcript_wake_queues_the_vtt_and_its_failure_is_a_tray_line_without_a_notice() {
+        let rec = saved("Weekly sync");
+        let vtt = "2026-12-01 14.30 Weekly sync - transcript.vtt";
+        std::fs::write(rec.dir.join(vtt), b"WEBVTT\n").unwrap();
+        let mut u = Uploader::new(UploadQueue::new(rec.dir.join("queue").join("q.json")));
+        u.wake(
+            Wake::Transcript {
+                manifest_path: rec.manifest.clone(),
+                server_recording_id: Uuid::new_v4(),
+                filename: vtt.to_string(),
+            },
+            &Logger::default(),
+        );
+        assert_eq!(u.queue().items().len(), 1);
+        assert!(u.queue().items()[0].is_transcript());
+        let on_disk = UploadQueue::load(&rec.dir.join("queue").join("q.json")).unwrap();
+        assert!(on_disk.items()[0].is_transcript(), "the wake saved the queue");
+
+        let env = FakeEnv::new(Some(closed_address().as_str()), Some(KEY));
+        u.tick(&env, SystemTime::now());
+        let shown = env.last_shown().expect("a failure line");
+        assert_eq!(shown.title, "Weekly sync (transcript)");
+        assert!(matches!(shown.phase, UploadPhase::Failed(UploadFailure::Offline { .. })), "{shown:?}");
+        assert!(env.notes.lock().unwrap().is_empty(), "no desktop notice for a transcript");
+        assert_eq!(*env.counts.lock().unwrap(), vec!["transcript_upload_failures".to_string()]);
     }
 
     #[test]

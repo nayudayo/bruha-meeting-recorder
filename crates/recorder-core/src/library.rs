@@ -37,6 +37,22 @@ pub enum UploadState {
     Done,
 }
 
+/// Where the newest transcript stands on its way to bruhaOS.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", content = "detail")]
+pub enum TranscriptUploadState {
+    /// bruhaOS never gave this recording an id (uploaded by an older app, or not uploaded): a
+    /// transcript stays on this computer. The window shows [`upload::MSG_TRANSCRIPT_LOCAL`].
+    LocalOnly,
+    /// The recording is on bruhaOS and no transcript has been queued.
+    NotQueued,
+    Queued,
+    Uploading,
+    Failed(String),
+    Dropped(String),
+    Done,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LibraryEntry {
     pub folder: PathBuf,
@@ -54,6 +70,7 @@ pub struct LibraryEntry {
     pub transcript: TranscriptState,
     pub live_transcript: bool,
     pub upload: UploadState,
+    pub transcript_upload: TranscriptUploadState,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -100,20 +117,41 @@ pub fn find_manifest(dir: &Path) -> Option<PathBuf> {
     found.into_iter().next()
 }
 
-fn base_of(manifest_path: &Path) -> String {
+/// `<base>` of a `<base> - recording.json` path.
+pub fn base_of(manifest_path: &Path) -> String {
     let name = manifest_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     name.strip_suffix(MANIFEST_SUFFIX).unwrap_or(&name).to_string()
 }
 
-fn upload_state(queue: &UploadQueue, manifest_path: &Path) -> UploadState {
-    match queue.items().iter().find(|i| i.manifest_path == manifest_path).map(|i| &i.state) {
-        None => UploadState::NotQueued,
-        Some(ItemState::Queued) => UploadState::Queued,
-        Some(ItemState::Uploading) => UploadState::Uploading,
-        Some(ItemState::Failed { last_error, .. }) => UploadState::Failed(last_error.clone()),
-        Some(ItemState::Dropped { reason }) => UploadState::Dropped(reason.clone()),
-        Some(ItemState::Done) => UploadState::Done,
+fn item_state(state: &ItemState) -> UploadState {
+    match state {
+        ItemState::Queued => UploadState::Queued,
+        ItemState::Uploading => UploadState::Uploading,
+        ItemState::Failed { last_error, .. } => UploadState::Failed(last_error.clone()),
+        ItemState::Dropped { reason } => UploadState::Dropped(reason.clone()),
+        ItemState::Done => UploadState::Done,
     }
+}
+
+/// The newest transcript upload of the recording. `None` for a recording with no id on bruhaOS.
+fn transcript_upload_state(queue: &UploadQueue, manifest_path: &Path, dir: &Path, base: &str) -> TranscriptUploadState {
+    if upload::read_server_id(dir, base).is_none() {
+        return TranscriptUploadState::LocalOnly;
+    }
+    let newest = queue.items().iter().rev().find(|i| i.manifest_path == manifest_path && i.is_transcript());
+    match newest.map(|i| item_state(&i.state)) {
+        None => TranscriptUploadState::NotQueued,
+        Some(UploadState::Queued) => TranscriptUploadState::Queued,
+        Some(UploadState::Uploading) => TranscriptUploadState::Uploading,
+        Some(UploadState::Failed(why)) => TranscriptUploadState::Failed(why),
+        Some(UploadState::Dropped(why)) => TranscriptUploadState::Dropped(why),
+        Some(UploadState::Done | UploadState::NotQueued) => TranscriptUploadState::Done,
+    }
+}
+
+fn upload_state(queue: &UploadQueue, manifest_path: &Path) -> UploadState {
+    let recording = queue.items().iter().find(|i| i.manifest_path == manifest_path && !i.is_transcript());
+    recording.map_or(UploadState::NotQueued, |i| item_state(&i.state))
 }
 
 fn entry_for(dir: &Path, queue: &UploadQueue) -> Option<LibraryEntry> {
@@ -145,6 +183,7 @@ fn entry_for(dir: &Path, queue: &UploadQueue) -> Option<LibraryEntry> {
         transcript,
         live_transcript: is_file(&dir.join(naming::live_transcript_file(&base))),
         upload: upload_state(queue, &manifest_path),
+        transcript_upload: transcript_upload_state(queue, &manifest_path, dir, &base),
         base,
     })
 }
@@ -424,6 +463,48 @@ mod tests {
             assert_eq!(scan(&root.0, &queue)[0].upload, expected);
         }
         assert!(!queue_path.exists(), "scan never saved the queue");
+    }
+
+    #[test]
+    fn the_transcript_upload_state_says_local_only_without_a_server_id_and_follows_the_queue_with_one() {
+        let root = Root::new();
+        let (dir, base) = fake(&root, "queued", "2026-12-01T14:30:05+08:00", ManifestStatus::Complete);
+        let manifest_path = dir.join(naming::manifest_file(&base));
+        let mut queue = UploadQueue::new(root.0.join("queue.json"));
+        queue.enqueue(manifest_path.clone());
+        queue.mark(queue.items()[0].id, ItemState::Done);
+        assert_eq!(scan(&root.0, &queue)[0].transcript_upload, TranscriptUploadState::LocalOnly);
+
+        let server_id = Uuid::new_v4();
+        upload::save_server_id(&dir, &base, server_id).unwrap();
+        assert_eq!(scan(&root.0, &queue)[0].transcript_upload, TranscriptUploadState::NotQueued);
+
+        let item = queue.enqueue_transcript(manifest_path, server_id, naming::transcript_file(&base, "vtt"));
+        let cases = [
+            (ItemState::Queued, TranscriptUploadState::Queued),
+            (ItemState::Uploading, TranscriptUploadState::Uploading),
+            (
+                ItemState::Failed { attempts: 1, last_error: "No connection".into(), next_at: None },
+                TranscriptUploadState::Failed("No connection".into()),
+            ),
+            (ItemState::Dropped { reason: "gone".into() }, TranscriptUploadState::Dropped("gone".into())),
+            (ItemState::Done, TranscriptUploadState::Done),
+        ];
+        for (state, expected) in cases {
+            queue.mark(item, state);
+            let entry = &scan(&root.0, &queue)[0];
+            assert_eq!(entry.transcript_upload, expected);
+            assert_eq!(entry.upload, UploadState::Done, "the recording's own state is not the transcript's");
+        }
+    }
+
+    #[test]
+    fn the_recordings_upload_state_survives_its_item_being_forgotten_while_a_transcript_item_stays() {
+        let root = Root::new();
+        let (dir, base) = fake(&root, "queued", "2026-12-01T14:30:05+08:00", ManifestStatus::Complete);
+        let mut queue = UploadQueue::new(root.0.join("queue.json"));
+        queue.enqueue_transcript(dir.join(naming::manifest_file(&base)), Uuid::new_v4(), "t.vtt".into());
+        assert_eq!(scan(&root.0, &queue)[0].upload, UploadState::NotQueued);
     }
 
     #[test]

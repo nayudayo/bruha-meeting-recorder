@@ -17,9 +17,10 @@ use recorder_core::manifest::{
 use recorder_core::encoder::{EncoderOpts, PartRoller};
 use recorder_core::naming::TrackKind;
 use recorder_core::upload::{
-    AudioSet, ERR_DAILY_LIMIT, ERR_FILE_MISSING, ERR_KEY_REJECTED, ItemState, MissingFile, RunOutcome,
+    AudioSet, ERR_DAILY_LIMIT, ERR_FILE_MISSING, ERR_KEY_REJECTED, ItemJob, ItemState, MSG_DELETED,
+    MSG_NOT_ON_SERVER, MSG_TOO_MANY_TRANSCRIPTS, MSG_TRANSCRIPT_TOO_LARGE, MissingFile, RunOutcome,
     Timeouts, UploadEvent, UploadProgress, UploadQueue, WorkerSettings, create_body,
-    files_on_disk, http_client, run_once, run_once_observed,
+    files_on_disk, http_client, read_server_id, run_once, run_once_observed,
 };
 use uuid::Uuid;
 
@@ -971,4 +972,252 @@ fn upload_without_the_marker_mixes_again_even_when_a_recording_ogg_is_there() {
     assert!(matches!(events.as_slice(), [UploadEvent::Mixing(_)]), "{events:?}");
     let puts: Vec<_> = rig.server.seen().into_iter().filter(|s| s.method == "PUT").collect();
     assert_ne!(puts[0].body, b"left by a crash".to_vec(), "the stray file was replaced, not uploaded");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Transcripts: append → PUT → confirm
+// ---------------------------------------------------------------------------------------------
+
+const VTT_NAME: &str = "2026-12-01 14.30 Weekly sync - transcript.vtt";
+const VTT: &[u8] = b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nhello\n";
+const APPEND: &str = "POST /api/recordings/:id/files";
+const CONFIRM: &str = "POST /api/recordings/:id/files/:id/confirm";
+
+/// A rig whose recording has uploaded, with the server id saved and a transcript VTT on disk.
+fn uploaded_rig() -> (Rig, Uuid) {
+    let mut rig = rig(false);
+    let created = rig.server.created(&THREE, 1);
+    rig.server.on("POST /api/recordings", vec![created]);
+    rig.ok_tail(&[1, 2, 3]);
+    let id = rig.queue.items()[0].id;
+    assert_eq!(rig.run(), RunOutcome::Uploaded(id));
+    let server_id = read_server_id(&rig.rec.dir, BASE).expect("the create saved the server id");
+    fs::write(rig.rec.dir.join(VTT_NAME), VTT).unwrap();
+    (rig, server_id)
+}
+
+impl Rig {
+    fn queue_transcript(&mut self, server_id: Uuid) -> Uuid {
+        self.queue.enqueue_transcript(self.rec.manifest_path.clone(), server_id, VTT_NAME.to_string())
+    }
+
+    fn transcript_state(&self) -> ItemState {
+        self.queue.items().iter().rev().find(|i| i.is_transcript()).unwrap().state.clone()
+    }
+
+    fn routes_after(&self, skip: usize) -> Vec<String> {
+        self.server.seen().iter().skip(skip).map(|s| format!("{} {}", s.method, s.route)).collect()
+    }
+}
+
+#[test]
+fn transcript_append_sends_one_vtt_confirms_it_and_never_calls_complete() {
+    let (mut rig, server_id) = uploaded_rig();
+    let skip = rig.server.seen().len();
+    let created = rig.server.created(&[("transcript", 1)], 10);
+    rig.server.on(APPEND, vec![created]);
+    rig.server.on("PUT /put/10", vec![reply(200, r#"{"Key":"x"}"#)]);
+    rig.server.on(CONFIRM, vec![reply(200, r#"{"status":"ready"}"#)]);
+    let item = rig.queue_transcript(server_id);
+
+    let mut reports: Vec<UploadProgress> = Vec::new();
+    let client = http_client(Timeouts::default());
+    let out = run_once(&mut rig.queue, &client, &rig.settings, SystemTime::now(), &mut |p| reports.push(p));
+    assert_eq!(out, RunOutcome::Uploaded(item));
+    assert_eq!(rig.transcript_state(), ItemState::Done);
+    assert_eq!(rig.state(), ItemState::Done, "the recording's own item is untouched");
+    assert_eq!(rig.routes_after(skip), vec![APPEND, "PUT /put/10", CONFIRM]);
+
+    let seen = rig.server.seen();
+    let append: serde_json::Value = serde_json::from_slice(&seen[skip].body).unwrap();
+    assert_eq!(
+        append,
+        serde_json::json!({
+            "kind": "transcript", "filename": VTT_NAME, "sizeBytes": VTT.len(), "contentType": "text/vtt"
+        })
+    );
+    assert_eq!(seen[skip].headers.get("authorization"), Some(&format!("Bearer {KEY}")));
+    assert_eq!(seen[skip + 1].body, VTT.to_vec());
+    assert_eq!(seen[skip + 1].headers["content-type"], "text/vtt");
+    assert_eq!(rig.server.count("POST /api/recordings/:id/complete"), 1, "only the recording's own");
+    let last = reports.last().unwrap();
+    let size = VTT.len() as u64;
+    assert_eq!((last.file_index, last.file_count, last.bytes_sent, last.bytes_total), (1, 1, size, size));
+    assert!(reports.iter().all(|r| r.recording == item));
+}
+
+#[test]
+fn the_server_id_is_saved_when_the_first_create_succeeds_even_if_the_upload_then_fails() {
+    let mut rig = rig(false);
+    let created = rig.server.created(&THREE, 1);
+    let answer: serde_json::Value = serde_json::from_str(&created.body).unwrap();
+    rig.server.on("POST /api/recordings", vec![created]);
+    rig.server.on("PUT /put/1", vec![reply(500, "{}")]);
+    let out = rig.run();
+    assert!(matches!(out, RunOutcome::Failed(..)), "{out:?}");
+    let saved = read_server_id(&rig.rec.dir, BASE).expect("saved before the first PUT");
+    assert_eq!(saved.to_string(), answer["recordingId"].as_str().unwrap());
+    let names: Vec<String> = fs::read_dir(&rig.rec.dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(!names.iter().any(|n| n.ends_with(".tmp")), "{names:?}");
+    let on_disk: RecordingManifest = serde_json::from_slice(&fs::read(&rig.rec.manifest_path).unwrap()).unwrap();
+    assert_eq!(on_disk, rig.rec.manifest, "recording.json is not changed by the upload");
+}
+
+#[test]
+fn a_recording_with_no_saved_id_reads_as_none() {
+    let rec = recording(false);
+    assert_eq!(read_server_id(&rec.dir, BASE), None);
+    fs::write(rec.dir.join(format!("{BASE} - bruhaos.json")), b"{ not json").unwrap();
+    assert_eq!(read_server_id(&rec.dir, BASE), None);
+}
+
+#[test]
+fn transcript_append_retries_a_503_with_the_same_backoff_as_a_recording() {
+    let (mut rig, server_id) = uploaded_rig();
+    let created = rig.server.created(&[("transcript", 1)], 10);
+    rig.server.on(APPEND, vec![reply(503, r#"{"error":"storage_unavailable"}"#), created]);
+    rig.server.on("PUT /put/10", vec![reply(200, "{}")]);
+    rig.server.on(CONFIRM, vec![reply(200, "{}")]);
+    let item = rig.queue_transcript(server_id);
+    let now = SystemTime::now();
+
+    let first = rig.run_at(now);
+    assert!(matches!(first, RunOutcome::Failed(id, ref why) if id == item && why.contains("503")), "{first:?}");
+    let ItemState::Failed { attempts, next_at, .. } = rig.transcript_state() else { panic!("not failed") };
+    assert_eq!(attempts, 1);
+    let next_at = next_at.expect("a retry time");
+    assert_eq!(rig.run_at(now - Duration::from_secs(1)), RunOutcome::Idle);
+    assert_eq!(rig.run_at(next_at), RunOutcome::Uploaded(item));
+}
+
+#[test]
+fn transcript_append_refreshes_after_an_expired_put_url_and_asks_again() {
+    let (mut rig, server_id) = uploaded_rig();
+    let first = rig.server.created(&[("transcript", 1)], 10);
+    let second = rig.server.created(&[("transcript", 1)], 11);
+    rig.server.on(APPEND, vec![first, second]);
+    rig.server.on("PUT /put/10", vec![reply(400, PUT_REAL_400)]);
+    rig.server.on("PUT /put/11", vec![reply(200, "{}")]);
+    rig.server.on(CONFIRM, vec![reply(200, "{}")]);
+    let item = rig.queue_transcript(server_id);
+    assert_eq!(rig.run(), RunOutcome::Uploaded(item));
+    assert_eq!(rig.server.count(APPEND), 2);
+}
+
+#[test]
+fn transcript_append_answers_map_to_clear_messages() {
+    let cases: [(u16, &str, &str); 6] = [
+        (401, r#"{"error":"unauthorized"}"#, ERR_KEY_REJECTED),
+        (404, r#"{"error":"not_found"}"#, MSG_NOT_ON_SERVER),
+        (409, r#"{"error":"too_many_versions"}"#, MSG_TOO_MANY_TRANSCRIPTS),
+        (413, r#"{"error":"over_budget"}"#, ERR_DAILY_LIMIT),
+        (400, r#"{"error":"invalid","field":"sizeBytes"}"#, MSG_TRANSCRIPT_TOO_LARGE),
+        (400, r#"{"error":"invalid","field":"filename"}"#, "bruhaOS refused the transcript (filename)"),
+    ];
+    for (status, body, message) in cases {
+        let (mut rig, server_id) = uploaded_rig();
+        rig.server.on(APPEND, vec![reply(status, body)]);
+        let item = rig.queue_transcript(server_id);
+        let out = rig.run();
+        assert_eq!(out, RunOutcome::Failed(item, message.to_string()), "{status}");
+        let ItemState::Failed { last_error, next_at, .. } = rig.transcript_state() else { panic!("{status}") };
+        assert_eq!((last_error.as_str(), next_at), (message, None), "{status}: waits for the user, no retry timer");
+        assert_eq!(rig.server.count(APPEND), 1, "{status}: not retried");
+        assert_eq!(rig.state(), ItemState::Done, "{status}: the recording stays uploaded");
+    }
+}
+
+#[test]
+fn transcript_append_to_a_recording_deleted_on_the_server_is_dropped() {
+    let (mut rig, server_id) = uploaded_rig();
+    rig.server.on(APPEND, vec![reply(410, r#"{"error":"deleted"}"#)]);
+    let item = rig.queue_transcript(server_id);
+    assert_eq!(rig.run(), RunOutcome::Dropped(item, MSG_DELETED.to_string()));
+    assert!(matches!(rig.transcript_state(), ItemState::Dropped { .. }));
+}
+
+#[test]
+fn transcript_append_that_the_server_already_holds_sends_no_bytes() {
+    let (mut rig, server_id) = uploaded_rig();
+    let skip = rig.server.seen().len();
+    rig.server.on(APPEND, vec![reply(200, &format!(r#"{{"recordingId":"{server_id}","uploads":[]}}"#))]);
+    let item = rig.queue_transcript(server_id);
+    assert_eq!(rig.run(), RunOutcome::Uploaded(item));
+    assert_eq!(rig.routes_after(skip), vec![APPEND]);
+}
+
+#[test]
+fn a_missing_transcript_file_fails_without_a_request() {
+    let (mut rig, server_id) = uploaded_rig();
+    fs::remove_file(rig.rec.dir.join(VTT_NAME)).unwrap();
+    let skip = rig.server.seen().len();
+    let item = rig.queue_transcript(server_id);
+    let out = rig.run();
+    assert!(matches!(&out, RunOutcome::Failed(id, why) if *id == item && why.starts_with(ERR_FILE_MISSING)), "{out:?}");
+    assert_eq!(rig.routes_after(skip), Vec::<String>::new());
+}
+
+#[test]
+fn a_re_transcribe_replaces_a_transcript_that_has_not_gone_up_and_follows_one_that_has() {
+    let (mut rig, server_id) = uploaded_rig();
+    let first = rig.queue_transcript(server_id);
+    let second = rig.queue_transcript(server_id);
+    let ids: Vec<Uuid> = rig.queue.items().iter().filter(|i| i.is_transcript()).map(|i| i.id).collect();
+    assert_eq!(ids, vec![second], "the waiting one was replaced");
+    assert_ne!(first, second);
+
+    let created = rig.server.created(&[("transcript", 1)], 10);
+    rig.server.on(APPEND, vec![created]);
+    rig.server.on("PUT /put/10", vec![reply(200, "{}")]);
+    rig.server.on(CONFIRM, vec![reply(200, "{}")]);
+    assert_eq!(rig.run(), RunOutcome::Uploaded(second));
+
+    let third = rig.queue_transcript(server_id);
+    let ids: Vec<Uuid> = rig.queue.items().iter().filter(|i| i.is_transcript()).map(|i| i.id).collect();
+    assert_eq!(ids, vec![second, third], "a finished one stays; the new one follows");
+    let created = rig.server.created(&[("transcript", 2)], 11);
+    rig.server.on(APPEND, vec![created]);
+    rig.server.on("PUT /put/11", vec![reply(200, "{}")]);
+    rig.server.on(CONFIRM, vec![reply(200, "{}")]);
+    assert_eq!(rig.run(), RunOutcome::Uploaded(third));
+    assert_eq!(rig.server.count(APPEND), 2);
+}
+
+#[test]
+fn a_transcript_item_never_stops_the_same_recording_being_queued_or_looked_up() {
+    let (mut rig, server_id) = uploaded_rig();
+    rig.queue_transcript(server_id);
+    let before = rig.queue.items().len();
+    rig.queue.enqueue(rig.rec.manifest_path.clone());
+    assert_eq!(rig.queue.items().len(), before, "the recording is already queued");
+
+    let mut only_transcript = UploadQueue::new(rig.queue_path.clone());
+    only_transcript.enqueue_transcript(rig.rec.manifest_path.clone(), server_id, VTT_NAME.to_string());
+    only_transcript.enqueue(rig.rec.manifest_path.clone());
+    assert_eq!(only_transcript.items().len(), 2, "a transcript item does not count as the recording");
+}
+
+#[test]
+fn a_queue_file_from_before_transcripts_reads_every_item_as_a_recording() {
+    let rig = rig(false);
+    rig.queue.save().unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&rig.queue_path).unwrap()).unwrap();
+    json["items"][0].as_object_mut().unwrap().remove("job");
+    fs::write(&rig.queue_path, serde_json::to_vec(&json).unwrap()).unwrap();
+    let loaded = UploadQueue::load(&rig.queue_path).unwrap();
+    assert_eq!(loaded.items()[0].job, ItemJob::Recording);
+}
+
+#[test]
+fn a_queued_transcript_survives_a_restart() {
+    let (mut rig, server_id) = uploaded_rig();
+    rig.queue_transcript(server_id);
+    rig.queue.save().unwrap();
+    let loaded = UploadQueue::load(&rig.queue_path).unwrap();
+    let item = loaded.items().iter().find(|i| i.is_transcript()).unwrap();
+    assert_eq!(item.job, ItemJob::Transcript { server_recording_id: server_id, filename: VTT_NAME.to_string() });
+    assert_eq!(item.state, ItemState::Queued);
 }

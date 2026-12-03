@@ -10,6 +10,7 @@ pub mod live;
 pub mod models;
 pub mod recovery;
 pub mod settings;
+pub mod transcriber;
 pub mod tray;
 pub mod uploader;
 
@@ -30,6 +31,7 @@ use crate::ipc::{Bridge, ConnEvent, Reply};
 use crate::keystore::Keystore;
 use crate::live::{LiveView, ModelsLiveFactory, WindowEvents};
 use crate::settings::{Settings, resolve_server_url};
+use crate::transcriber::{ModelsBackend, TranscribeStatus, Transcriber};
 use crate::tray::{MenuAction, Os, TrayController};
 use crate::uploader::{MixNotices, Snapshot, UploadEnv, Uploader, Wake};
 
@@ -112,6 +114,39 @@ impl UploadEnv for AppUploadEnv {
 
     fn count(&self, counter: &str, n: u64) {
         lock(&self.shared).engine.usage.record(counter, n);
+    }
+
+    fn log(&self) -> &Logger {
+        &self.log
+    }
+}
+
+/// What the transcriber reads from, and tells, the app: settings and the live folder from the
+/// shared state, the upload worker through its wake channel, the window through an event.
+struct AppTranscribeEnv {
+    shared: SharedState,
+    app: AppHandle,
+    log: Logger,
+}
+
+impl transcriber::Env for AppTranscribeEnv {
+    fn upload_enabled(&self) -> bool {
+        lock(&self.shared).engine.settings().upload_enabled
+    }
+
+    fn recording_folder(&self) -> Option<PathBuf> {
+        lock(&self.shared).engine.recording_folder()
+    }
+
+    fn queue_upload(&self, wake: Wake) -> Result<(), String> {
+        lock(&self.shared).uploads.send(wake).map_err(|e| e.to_string())
+    }
+
+    fn emit(&self, status: &TranscribeStatus) {
+        use tauri::Emitter;
+        if let Err(e) = self.app.emit(transcriber::STATUS_EVENT, status) {
+            self.log.warn(&format!("transcribe_status not sent: {e}"));
+        }
     }
 
     fn log(&self) -> &Logger {
@@ -523,7 +558,10 @@ pub fn run() {
             models::model_download,
             models::model_cancel,
             models::model_delete,
-            models::model_set_default
+            models::model_set_default,
+            transcriber::transcribe,
+            transcriber::transcribe_cancel,
+            transcriber::transcribe_state
         ])
         .setup(|app| {
             #[cfg(target_os = "macos")]
@@ -614,9 +652,16 @@ pub fn run() {
                     }
                 });
             }
+            let transcriber = Transcriber::new(
+                Arc::new(AppTranscribeEnv { shared: shared.clone(), app: handle.clone(), log: log.clone() }),
+                Arc::new(ModelsBackend(models.clone())),
+                lock(&shared).recordings_dir.clone(),
+            );
+            transcriber.spawn();
             app.manage(shared.clone());
             app.manage(tray_slot.clone());
             app.manage(models);
+            app.manage(transcriber);
             spawn_refresh_loop(handle.clone(), shared.clone(), tray_slot);
             if !settings.consent_acknowledged {
                 open_consent(&handle);
@@ -630,6 +675,9 @@ pub fn run() {
         // Closing the last window must not quit a tray app.
         RunEvent::ExitRequested { api, code, .. } if code.is_none() => api.prevent_exit(),
         RunEvent::Exit => {
+            if let Some(transcriber) = handle.try_state::<Arc<Transcriber>>() {
+                transcriber.shutdown();
+            }
             if let Some(shared) = handle.try_state::<SharedState>() {
                 lock(&shared).engine.shutdown();
             }

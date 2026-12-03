@@ -81,6 +81,12 @@ pub fn transcript_file(base: &str, ext: &str) -> String {
     format!("{base} - transcript.{ext}")
 }
 
+/// Where the app keeps the id bruhaOS gave the recording, once its upload created it there. It is
+/// a file of its own so `recording.json`, which goes to the server, never changes after upload.
+pub fn server_id_file(base: &str) -> String {
+    format!("{base} - bruhaos.json")
+}
+
 /// The draft written while a recording runs; it stays on this computer.
 pub fn live_transcript_file(base: &str) -> String {
     format!("{base} - live transcript.vtt")

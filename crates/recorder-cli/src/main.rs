@@ -589,6 +589,9 @@ fn event_line(event: &UploadEvent) -> String {
         UploadEvent::MicTrackDamaged { issue, .. } => {
             format!("the mic track is damaged, the mix has silence for the rest of it: {issue}")
         }
+        UploadEvent::ServerIdNotSaved { error, .. } => {
+            format!("the server id could not be saved, so a transcript will stay on this computer: {error}")
+        }
     }
 }
 

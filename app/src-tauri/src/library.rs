@@ -42,6 +42,9 @@ pub fn mix(root: &Path, folder: &Path, live: Option<&Path>, log: &Logger) -> Res
         UploadEvent::MicTrackDamaged { recording, issue } => log.warn(&format!(
             "mic_track_damaged recording={recording} the mix has silence for the rest of the mic: {issue}"
         )),
+        UploadEvent::ServerIdNotSaved { recording, error } => {
+            log.warn(&format!("server_id_not_saved recording={recording}: {error}"));
+        }
     })
     .map_err(|e| e.to_string())
 }

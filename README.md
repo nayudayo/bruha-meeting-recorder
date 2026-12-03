@@ -127,11 +127,15 @@ Desktop/Meeting Recordings/<date time title>/
   <base> - speakers.jsonl       who spoke when, one JSON line per event
   <base> - speakers.vtt         the same, as WebVTT cues with the name only
   <base> - recording.json       the manifest: ids, times, pauses, warnings, the mixed file
+  <base> - bruhaos.json         the id bruhaOS gave the recording, written when the upload creates it (never sent)
+  <base> - transcript.txt / .vtt / .json   the local transcript, once you transcribe the recording
 ```
 
 `mic.ogg` is your voice. `meeting.ogg` is everyone else. `recording.ogg` is both together, mono. The two speaker files exist only when the extension sent names. The folder may also hold a hidden `.mix.lock` file, which stops two mixes from running in one folder at once. It is safe to delete when the app is closed.
 
 **What goes to bruhaOS.** The mixed `recording.ogg`, the two speaker files and `recording.json`. The mic and meeting tracks stay on your computer. The marker is never sent.
+
+**Transcript upload.** When you transcribe a recording, the app saves the three transcript files, then sends the `.vtt` to bruhaOS (kind `transcript`) if "Upload after recording" is on and bruhaOS already holds the recording. It runs append → PUT → confirm, with the same retries, backoff and 6 hour limit as a recording, and never calls "complete" again. Transcribing again sends the new version, and bruhaOS shows the newest one (it keeps at most 20 versions per recording). The app knows the recording's id on bruhaOS from `<base> - bruhaos.json`, which the upload writes right after its first create. A recording uploaded by an older build has no such file: its transcript stays on this computer and the Library says "Transcript saved on this computer". With upload Off the transcript is never sent, and turning upload on later does not send it; transcribe again to send it. A failed transcript upload shows in the tray line as "<title> (transcript)" and in the Library, with no desktop notice. The live draft (`live transcript.vtt`) is never uploaded.
 
 **When the mix runs.** The app mixes the two tracks when the upload starts, on its own thread, so the tray stays responsive. A recording found after a crash is mixed the same way. A finished mix is reused on a retry or a restart, but only when the marker says it is complete; a `recording.ogg` without its marker is made again. With "Upload after recording" Off, nothing is mixed.
 
