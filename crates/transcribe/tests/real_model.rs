@@ -138,7 +138,6 @@ fn a_spoken_tagalog_clip_becomes_a_timed_named_transcript() {
 
     let mut previous_end = 0;
     for s in &transcript.segments {
-        assert!(s.start_ms >= previous_end.min(s.start_ms), "segments out of order");
         assert!(s.end_ms >= s.start_ms, "segment ends before it starts: {s:?}");
         assert!(s.start_ms >= previous_end, "segment starts before the last one ended: {s:?} after {previous_end}");
         previous_end = s.end_ms;

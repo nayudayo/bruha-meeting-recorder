@@ -2,6 +2,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
@@ -115,35 +117,127 @@ pub fn render_json(transcript: &Transcript) -> Result<String, TranscribeError> {
     Ok(serde_json::to_string_pretty(&doc)?)
 }
 
-/// Writes `<base> - transcript.txt/.vtt/.json` into `dir`. Each file is staged under a temporary
-/// name first and the three are renamed into place only after every one was written, so a reader
-/// never sees a half-written file and a failed write leaves the previous transcript untouched.
+/// Names for the temporary files of one run, so two runs in one folder never share a temp file.
+fn run_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    format!("{}-{nanos}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Writes `<base> - transcript.txt/.vtt/.json` into `dir`, all or nothing.
+///
+/// All three are staged under temporary names first. Each existing file is then moved aside to a
+/// backup and its new file renamed into place. If any step fails, every file already replaced is
+/// put back and every temporary and backup file of this run is deleted, so the folder holds the
+/// previous transcript exactly as it was and the error names the step that failed. A file that
+/// cannot be restored is named in the error too. A reader never sees a half-written file.
 pub fn write_outputs(dir: &Path, base: &str, transcript: &Transcript) -> Result<Outputs, TranscribeError> {
+    write_outputs_with(dir, base, transcript, &|from, to| fs::rename(from, to))
+}
+
+/// [`write_outputs`] with the rename step injectable, so a test can make a rename fail.
+fn write_outputs_with(
+    dir: &Path,
+    base: &str,
+    transcript: &Transcript,
+    rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<Outputs, TranscribeError> {
     let files = [
         ("txt", render_txt(transcript)),
         ("vtt", render_vtt(transcript)),
         ("json", render_json(transcript)?),
     ];
+    let id = run_id();
     let io = |path: &Path, source| TranscribeError::Io { path: path.to_path_buf(), source };
+    let sibling = |target: &Path, suffix: &str| {
+        let mut name = target.file_name().unwrap_or_default().to_os_string();
+        name.push(format!(".{id}.{suffix}"));
+        target.with_file_name(name)
+    };
 
-    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut staged: Vec<Staged> = Vec::new();
     for (ext, body) in &files {
         let target = dir.join(naming::transcript_file(base, ext));
-        let temp = dir.join(format!("{}.tmp", naming::transcript_file(base, ext)));
+        let temp = sibling(&target, "tmp");
+        let backup = sibling(&target, "bak");
         if let Err(e) = fs::write(&temp, body) {
-            for (leftover, _) in &staged {
-                let _ = fs::remove_file(leftover);
-            }
             let _ = fs::remove_file(&temp);
+            discard(&staged);
             return Err(io(&temp, e));
         }
-        staged.push((temp, target));
+        staged.push(Staged { temp, target, backup, had_old: false, installed: false });
     }
-    for (temp, target) in &staged {
-        fs::rename(temp, target).map_err(|e| io(target, e))?;
+
+    for i in 0..staged.len() {
+        let step = install(&mut staged[i], rename);
+        if let Err(failure) = step {
+            let unrestored = roll_back(&staged);
+            discard(&staged);
+            return Err(match unrestored.first() {
+                None => failure,
+                Some(stuck) => TranscribeError::Io {
+                    path: stuck.clone(),
+                    source: std::io::Error::other(format!(
+                        "writing the transcript failed ({failure}) and the previous file could not be put back; \
+                         it is saved as {}",
+                        sibling(stuck, "bak").display()
+                    )),
+                },
+            });
+        }
+    }
+    // The new transcript is in place; a backup that will not delete is only clutter.
+    for s in &staged {
+        if s.had_old {
+            let _ = fs::remove_file(&s.backup);
+        }
     }
     let path = |ext: &str| dir.join(naming::transcript_file(base, ext));
     Ok(Outputs { txt: path("txt"), vtt: path("vtt"), json: path("json") })
+}
+
+/// One output file's journey: written to `temp`, the old file (if any) moved to `backup`, then
+/// `temp` renamed to `target`.
+struct Staged {
+    temp: PathBuf,
+    target: PathBuf,
+    backup: PathBuf,
+    had_old: bool,
+    installed: bool,
+}
+
+fn install(s: &mut Staged, rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>) -> Result<(), TranscribeError> {
+    let io = |path: &Path, source| TranscribeError::Io { path: path.to_path_buf(), source };
+    if s.target.exists() {
+        rename(&s.target, &s.backup).map_err(|e| io(&s.target, e))?;
+        s.had_old = true;
+    }
+    rename(&s.temp, &s.target).map_err(|e| io(&s.target, e))?;
+    s.installed = true;
+    Ok(())
+}
+
+/// Puts every old file back and removes every new file that was installed. Returns the targets
+/// whose old file could not be restored.
+fn roll_back(staged: &[Staged]) -> Vec<PathBuf> {
+    let mut stuck = Vec::new();
+    for s in staged.iter().rev() {
+        if s.installed && fs::remove_file(&s.target).is_err() {
+            stuck.push(s.target.clone());
+            continue;
+        }
+        if s.had_old && fs::rename(&s.backup, &s.target).is_err() {
+            stuck.push(s.target.clone());
+        }
+    }
+    stuck
+}
+
+/// Deletes the temporary files of this run that still exist.
+fn discard(staged: &[Staged]) {
+    for s in staged {
+        let _ = fs::remove_file(&s.temp);
+    }
 }
 
 #[cfg(test)]
@@ -173,6 +267,99 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tr-wr-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn newer() -> Transcript {
+        Transcript { segments: vec![segment(0, 1_000, "bago", None)], ..sample() }
+    }
+
+    /// A rename that fails when `refuse(from, to)` says so, as a locked or read-only file would.
+    fn refusing(refuse: impl Fn(&str, &str) -> bool) -> impl Fn(&Path, &Path) -> std::io::Result<()> {
+        move |from, to| {
+            let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+            if refuse(&name(from), &name(to)) {
+                Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "locked"))
+            } else {
+                fs::rename(from, to)
+            }
+        }
+    }
+
+    fn contents(dir: &Path, base: &str) -> Vec<String> {
+        ["txt", "vtt", "json"]
+            .iter()
+            .map(|ext| fs::read_to_string(dir.join(naming::transcript_file(base, ext))).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_rename_failure_on_the_second_file_restores_the_old_transcript_and_leaves_no_stray_file() {
+        let dir = temp_dir();
+        write_outputs(&dir, "A", &sample()).unwrap();
+        let before = contents(&dir, "A");
+        let names_before = names_in(&dir);
+
+        let fail_vtt_install = refusing(|from, to| from.ends_with(".tmp") && to == "A - transcript.vtt");
+        let err = write_outputs_with(&dir, "A", &newer(), &fail_vtt_install).unwrap_err();
+
+        assert!(
+            matches!(&err, TranscribeError::Io { path, .. } if path.ends_with("A - transcript.vtt")),
+            "the error names the file that failed: {err}"
+        );
+        assert_eq!(contents(&dir, "A"), before, "the txt was replaced and must be back as it was");
+        assert_eq!(names_in(&dir), names_before, "no .tmp or .bak file may stay behind");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_locked_old_file_changes_nothing() {
+        // On Windows a transcript open in an editor cannot be moved or replaced.
+        let dir = temp_dir();
+        write_outputs(&dir, "A", &sample()).unwrap();
+        let before = contents(&dir, "A");
+        let names_before = names_in(&dir);
+
+        let locked_vtt = refusing(|from, _| from == "A - transcript.vtt");
+        let err = write_outputs_with(&dir, "A", &newer(), &locked_vtt).unwrap_err();
+
+        assert!(matches!(&err, TranscribeError::Io { path, .. } if path.ends_with("A - transcript.vtt")), "{err}");
+        assert_eq!(contents(&dir, "A"), before);
+        assert_eq!(names_in(&dir), names_before);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failure_on_a_first_ever_transcript_leaves_the_folder_empty() {
+        let dir = temp_dir();
+        let fail_json_install = refusing(|from, to| from.ends_with(".tmp") && to == "A - transcript.json");
+        let err = write_outputs_with(&dir, "A", &sample(), &fail_json_install).unwrap_err();
+        assert!(matches!(err, TranscribeError::Io { .. }));
+        assert_eq!(names_in(&dir), Vec::<String>::new(), "the txt and vtt just installed must be removed");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_successful_rewrite_leaves_no_backup_file() {
+        let dir = temp_dir();
+        write_outputs(&dir, "A", &sample()).unwrap();
+        write_outputs(&dir, "A", &newer()).unwrap();
+        assert_eq!(names_in(&dir).len(), 3, "{:?}", names_in(&dir));
+        assert_eq!(fs::read_to_string(dir.join("A - transcript.txt")).unwrap(), "[00:00:00] bago\n");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_runs_never_share_temp_file_names() {
+        assert_ne!(run_id(), run_id());
     }
 
     #[test]
