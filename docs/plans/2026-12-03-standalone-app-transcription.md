@@ -244,6 +244,12 @@ Speed labels show measured real-time factors only. Until a Mac and Windows measu
 - `crates/transcribe/src/stream.rs` (VAD chunker)
 - `crates/capture` (only if a PCM tap point is missing)
 - tests
+- Amended 2026-12-04 while building it, none of them a scope change:
+  - The tap needed no `crates/capture` change: it sits in the engine's per-track writer, after the aligner.
+  - `crates/transcribe/src/{whisper.rs, decode.rs, writers.rs, lib.rs}`: the file run and the live run share one parameter builder; the resampler hands out its output as it goes; `write_live_vtt`.
+  - `crates/transcribe/tests/live_real.rs` (ignored, real model).
+  - `crates/recorder-core/src/mix.rs`: `MIX_GAIN` and `limit` are public, so live mixes the way the finished mix does.
+  - `app/src-tauri/src/{lib.rs, settings.rs}` and `Cargo.toml`: commands `live_get`, `live_set`, `live_set_default`; the `live_transcript` setting; the `transcribe` dependency.
 **Produces:**
 - `transcribe::stream::Chunker`: feeds 16 kHz f32 and yields speech chunks of up to 15 s, using whisper-rs VAD or energy fallback if VAD streaming is unavailable in whisper-rs 0.16. Say which in the return.
 - A live worker thread with a bounded queue. Events `live_segment{start_ms,end_ms,text}` and `live_status{behind_ms}`.
