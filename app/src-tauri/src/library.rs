@@ -39,6 +39,9 @@ pub fn mix(root: &Path, folder: &Path, live: Option<&Path>, log: &Logger) -> Res
             "mix work folder of recording {recording} could not be removed: {}",
             path.display()
         )),
+        UploadEvent::MicTrackDamaged { recording, issue } => log.warn(&format!(
+            "mic_track_damaged recording={recording} the mix has silence for the rest of the mic: {issue}"
+        )),
     })
     .map_err(|e| e.to_string())
 }
@@ -126,6 +129,7 @@ mod tests {
             pauses: vec![],
             tracks,
             mixed: vec![],
+            mic_gaps: vec![],
             speaker_source: SpeakerSource::None,
             warnings: vec![],
             status: ManifestStatus::Complete,

@@ -310,6 +310,8 @@ struct Captured {
     mic: Vec<FinishedFile>,
     meeting: Vec<FinishedFile>,
     warnings: Vec<String>,
+    /// The stretches the mic was down and came back from (only a live capture has any).
+    mic_gaps: Vec<recorder_core::manifest::MicGap>,
     failure: Option<String>,
 }
 
@@ -399,6 +401,7 @@ fn record(args: &RecordArgs) -> BoxResult<PathBuf> {
         pauses: vec![],
         tracks: vec![],
         mixed: vec![],
+        mic_gaps: vec![],
         speaker_source: SpeakerSource::None,
         warnings: bind_warning.into_iter().collect(),
         status: ManifestStatus::Recording,
@@ -434,6 +437,7 @@ fn record(args: &RecordArgs) -> BoxResult<PathBuf> {
     ]
     .concat();
     manifest.pauses = clock.pauses();
+    manifest.mic_gaps = captured.mic_gaps;
     manifest.warnings.extend(captured.warnings);
     if let Some(failure) = captured.failure {
         manifest.warnings.push(failure.clone());
@@ -581,6 +585,9 @@ fn event_line(event: &UploadEvent) -> String {
         }
         UploadEvent::MixWorkFolderLeft { path, .. } => {
             format!("could not remove the mix work folder {}", path.display())
+        }
+        UploadEvent::MicTrackDamaged { issue, .. } => {
+            format!("the mic track is damaged, the mix has silence for the rest of it: {issue}")
         }
     }
 }

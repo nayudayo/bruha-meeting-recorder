@@ -137,22 +137,23 @@ impl StreamClock {
 #[cfg(feature = "mic")]
 pub use device::MicSource;
 
-/// The cpal worker behind the microphone and the Windows loopback. `pub(crate)` so
-/// `windows::LoopbackSource` reuses the reopen-once and stall handling instead of copying it.
+/// The cpal backend behind the microphone and the Windows loopback, run by
+/// [`SupervisedSource`](crate::recover::SupervisedSource). `pub(crate)` so
+/// `windows::LoopbackSource` reuses the reopen and stall handling instead of copying it.
 #[cfg(feature = "mic")]
 pub(crate) mod device {
-    use std::thread::{self, JoinHandle};
     use std::time::Instant;
 
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::{
         ErrorKind, FromSample, SampleFormat, SizedSample, Stream, StreamConfig, SupportedStreamConfig,
     };
-    use crossbeam_channel::{Receiver, Sender, bounded, select, unbounded};
+    use crossbeam_channel::Sender;
     use recorder_core::naming::TrackKind;
 
     use super::{StreamClock, To48k, downmix_to_mono};
-    use crate::{AudioBlock, AudioSource, BlockSink, CaptureError, Result};
+    use crate::recover::{Backend, Device, StreamEvent, SupervisedSource};
+    use crate::{AudioBlock, BlockSink, CaptureError, Result};
 
     /// Which cpal device a worker records from.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,13 +170,6 @@ pub(crate) mod device {
         fn noun(self) -> &'static str {
             match self {
                 Endpoint::Microphone => "microphone",
-                Endpoint::Loopback => "system audio",
-            }
-        }
-
-        fn short(self) -> &'static str {
-            match self {
-                Endpoint::Microphone => "mic",
                 Endpoint::Loopback => "system audio",
             }
         }
@@ -210,25 +204,16 @@ pub(crate) mod device {
         }
     }
 
-    /// A cpal device recorded on a worker thread, because a cpal stream is not `Send` on every
-    /// platform.
-    pub struct CpalSource {
+    /// A cpal device, opened by the supervisor on its worker thread (a cpal stream is not `Send`
+    /// on every platform) and reopened whenever it goes away.
+    pub struct CpalBackend {
         endpoint: Endpoint,
-        worker: Option<Worker>,
     }
+
+    pub type CpalSource = SupervisedSource<CpalBackend>;
 
     /// The default microphone.
     pub type MicSource = CpalSource;
-
-    struct Worker {
-        stop: Sender<()>,
-        handle: JoinHandle<()>,
-    }
-
-    /// What the stream callbacks tell the worker.
-    enum StreamEvent {
-        Fatal(String),
-    }
 
     impl CpalSource {
         /// Checks that a default input device exists and can report a configuration, so a missing
@@ -246,124 +231,58 @@ pub(crate) mod device {
         fn checked(endpoint: Endpoint) -> Result<Self> {
             let device = endpoint.device()?;
             endpoint.config(&device)?;
-            Ok(Self { endpoint, worker: None })
+            Ok(SupervisedSource::new(CpalBackend { endpoint }))
         }
     }
 
-    impl AudioSource for CpalSource {
-        fn start(&mut self, sink: BlockSink) -> Result<()> {
-            if self.worker.is_some() {
-                return Err(CaptureError::Device(format!("{} already started", self.endpoint.noun())));
-            }
-            let endpoint = self.endpoint;
-            let (ready_tx, ready_rx) = bounded::<Result<()>>(1);
-            let (stop_tx, stop_rx) = bounded::<()>(1);
-            let handle = thread::Builder::new()
-                .name(format!("{}-capture", endpoint.short().replace(' ', "-")))
-                .spawn(move || run(endpoint, sink, ready_tx, stop_rx))
-                .map_err(|e| {
-                    CaptureError::Device(format!("could not start the {} thread: {e}", endpoint.short()))
-                })?;
-            match ready_rx.recv() {
-                Ok(Ok(())) => {
-                    self.worker = Some(Worker { stop: stop_tx, handle });
-                    Ok(())
-                }
-                Ok(Err(e)) => {
-                    let _ = handle.join();
-                    Err(e)
-                }
-                Err(_) => {
-                    let _ = handle.join();
-                    Err(CaptureError::Device(format!(
-                        "the {} thread ended before it opened",
-                        endpoint.short()
-                    )))
-                }
-            }
-        }
+    /// The device as the supervisor tells devices apart: by cpal's id, shown by its name.
+    fn describe(device: &cpal::Device) -> Option<Device> {
+        let id = device.id().ok()?.to_string();
+        let name = device
+            .description()
+            .map(|d| d.name().to_string())
+            .unwrap_or_else(|_| id.clone());
+        Some(Device { id, name })
+    }
 
-        fn stop(&mut self) -> Result<()> {
-            if let Some(worker) = self.worker.take() {
-                let _ = worker.stop.send(());
-                worker.handle.join().map_err(|_| {
-                    CaptureError::Device(format!("the {} thread panicked", self.endpoint.short()))
-                })?;
-            }
-            Ok(())
+    impl Backend for CpalBackend {
+        type Stream = Stream;
+
+        fn noun(&self) -> &'static str {
+            self.endpoint.noun()
         }
 
         fn track(&self) -> TrackKind {
             self.endpoint.track()
         }
-    }
 
-    fn run(endpoint: Endpoint, sink: BlockSink, ready: Sender<Result<()>>, stop: Receiver<()>) {
-        let (event_tx, event_rx) = unbounded::<StreamEvent>();
-        let mut stream = match open(endpoint, &sink, &event_tx) {
-            Ok(stream) => stream,
-            Err(e) => {
-                let _ = ready.send(Err(e));
-                return;
-            }
-        };
-        let _ = ready.send(Ok(()));
-
-        let mut reopened = false;
-        loop {
-            select! {
-                recv(stop) -> _ => return,
-                recv(event_rx) -> event => {
-                    let Ok(StreamEvent::Fatal(reason)) = event else { return };
-                    drop(stream);
-                    if reopened {
-                        sink.counters().note(format!(
-                            "{} stopped after a second device error: {reason}",
-                            endpoint.short()
-                        ));
-                        sink.counters().mark_failed();
-                        return;
-                    }
-                    reopened = true;
-                    sink.counters().reopens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    sink.counters().note(format!(
-                        "{} stream restarted after an error ({reason}); the gap is silence",
-                        endpoint.short()
-                    ));
-                    // Events queued from the failed stream are stale now.
-                    while event_rx.try_recv().is_ok() {}
-                    stream = match open(endpoint, &sink, &event_tx) {
-                        Ok(stream) => stream,
-                        Err(e) => {
-                            sink.counters()
-                                .note(format!("{} could not be reopened: {e}", endpoint.short()));
-                            sink.counters().mark_failed();
-                            return;
-                        }
-                    };
-                }
-            }
+        fn open(
+            &mut self,
+            sink: &BlockSink,
+            events: &Sender<StreamEvent>,
+        ) -> Result<(Stream, Option<Device>)> {
+            let device = self.endpoint.device()?;
+            let supported = self.endpoint.config(&device)?;
+            let format = supported.sample_format();
+            let config: StreamConfig = supported.into();
+            let noun = self.endpoint.noun();
+            let stream = match format {
+                SampleFormat::F32 => build::<f32>(noun, &device, config, sink, events),
+                SampleFormat::I16 => build::<i16>(noun, &device, config, sink, events),
+                SampleFormat::U16 => build::<u16>(noun, &device, config, sink, events),
+                other => Err(CaptureError::Device(format!(
+                    "{noun} sample format {other} is not supported"
+                ))),
+            }?;
+            stream
+                .play()
+                .map_err(|e| CaptureError::Device(format!("{noun} could not start: {e}")))?;
+            Ok((stream, describe(&device)))
         }
-    }
 
-    fn open(endpoint: Endpoint, sink: &BlockSink, events: &Sender<StreamEvent>) -> Result<Stream> {
-        let device = endpoint.device()?;
-        let supported = endpoint.config(&device)?;
-        let format = supported.sample_format();
-        let config: StreamConfig = supported.into();
-        let noun = endpoint.noun();
-        let stream = match format {
-            SampleFormat::F32 => build::<f32>(noun, &device, config, sink, events),
-            SampleFormat::I16 => build::<i16>(noun, &device, config, sink, events),
-            SampleFormat::U16 => build::<u16>(noun, &device, config, sink, events),
-            other => Err(CaptureError::Device(format!(
-                "{noun} sample format {other} is not supported"
-            ))),
-        }?;
-        stream
-            .play()
-            .map_err(|e| CaptureError::Device(format!("{noun} could not start: {e}")))?;
-        Ok(stream)
+        fn default_device(&mut self) -> Option<Device> {
+            self.endpoint.device().ok().and_then(|d| describe(&d))
+        }
     }
 
     fn build<T>(
@@ -402,12 +321,16 @@ pub(crate) mod device {
                     }
                 },
                 move |err| {
-                    // A reroute, an xrun or a refused real-time promotion leaves the stream running.
-                    if !matches!(
-                        err.kind(),
-                        ErrorKind::DeviceChanged | ErrorKind::Xrun | ErrorKind::RealtimeDenied
-                    ) {
-                        let _ = error_events.send(StreamEvent::Fatal(err.to_string()));
+                    // An xrun or a refused real-time promotion leaves the stream running. A reroute
+                    // moves it to the new default by itself; the worker only notes the change.
+                    match err.kind() {
+                        ErrorKind::Xrun | ErrorKind::RealtimeDenied => {}
+                        ErrorKind::DeviceChanged => {
+                            let _ = error_events.send(StreamEvent::Rerouted);
+                        }
+                        _ => {
+                            let _ = error_events.send(StreamEvent::Fatal(err.to_string()));
+                        }
                     }
                 },
                 None,

@@ -255,6 +255,7 @@ mod tests {
                 track(TrackKind::Meeting, naming::track_file(base, TrackKind::Meeting, 1)),
             ],
             mixed: vec![],
+            mic_gaps: vec![],
             speaker_source: SpeakerSource::None,
             warnings: vec![],
             status,
@@ -507,6 +508,49 @@ mod tests {
         .unwrap_err();
         assert!(matches!(&err, LibraryError::MixFailed(why) if !why.is_empty()), "{err}");
         assert_eq!(failed, 1);
+    }
+
+    /// What an older build left when the mic failed: status `Interrupted`, the failure texts.
+    fn mark_failed_by_the_mic(dir: &Path, base: &str) {
+        let path = dir.join(naming::manifest_file(base));
+        let mut m: RecordingManifest = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        m.status = ManifestStatus::Interrupted;
+        m.warnings = vec![
+            "mic stopped after a second device error: device unplugged".into(),
+            "mic track failed during the recording; it is silent from that point".into(),
+        ];
+        manifest::write_atomic(&path, &m).unwrap();
+    }
+
+    #[test]
+    fn ensure_mixed_accepts_a_recording_an_old_build_marked_failed_by_the_mic() {
+        let root = Root::new();
+        let (dir, base) = real(&root, "mic-failed", ManifestStatus::Complete);
+        mark_failed_by_the_mic(&dir, &base);
+
+        let mut events = Vec::new();
+        let parts = ensure_mixed(&root.0, &dir, None, &mut |e| events.push(e)).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert!(!events.iter().any(|e| matches!(e, UploadEvent::MixFailed { .. })), "{events:?}");
+        let entry = &scan(&root.0, &empty_queue())[0];
+        assert_eq!(entry.status, ManifestStatus::Interrupted, "the Library shows it as interrupted");
+        assert!(entry.mixed.is_some(), "and it has a mix to play, transcribe and upload");
+    }
+
+    #[test]
+    fn ensure_mixed_makes_a_mix_when_the_failure_cut_the_mic_file_off() {
+        let root = Root::new();
+        let (dir, base) = real(&root, "mic-cut", ManifestStatus::Complete);
+        mark_failed_by_the_mic(&dir, &base);
+        let mic = dir.join(naming::track_file(&base, TrackKind::Mic, 1));
+        let bytes = fs::read(&mic).unwrap();
+        fs::write(&mic, &bytes[..bytes.len() / 2]).unwrap();
+
+        let mut events = Vec::new();
+        let parts = ensure_mixed(&root.0, &dir, None, &mut |e| events.push(e)).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert!(events.iter().any(|e| matches!(e, UploadEvent::MicTrackDamaged { .. })), "{events:?}");
+        assert!(!events.iter().any(|e| matches!(e, UploadEvent::MixFailed { .. })), "{events:?}");
     }
 
     #[test]

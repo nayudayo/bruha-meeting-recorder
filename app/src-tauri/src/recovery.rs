@@ -358,6 +358,7 @@ mod tests {
             pauses,
             tracks: vec![],
             mixed: vec![],
+            mic_gaps: vec![],
             speaker_source: SpeakerSource::None,
             warnings: vec![],
             status: ManifestStatus::Recording,

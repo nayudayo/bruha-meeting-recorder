@@ -217,6 +217,7 @@ fn recording(speakers: bool) -> Rec {
         pauses: vec![],
         tracks: vec![track(TrackKind::Mic, 1, &mic, 4_000), track(TrackKind::Meeting, 1, &meeting, 6_000)],
         mixed: vec![],
+        mic_gaps: vec![],
         speaker_source: if speakers { SpeakerSource::Captions } else { SpeakerSource::None },
         warnings: vec![],
         status: ManifestStatus::Complete,

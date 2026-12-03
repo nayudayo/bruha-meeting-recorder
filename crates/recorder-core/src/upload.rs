@@ -319,6 +319,9 @@ pub enum UploadEvent {
     MixFailed { recording: Uuid, error: String },
     /// A mix finished but its work folder could not be removed.
     MixWorkFolderLeft { recording: Uuid, path: PathBuf },
+    /// The mic track was missing or cut off. The mix is whole (the mic is silence from the cut),
+    /// so the upload carries on with it; this is for the log.
+    MicTrackDamaged { recording: Uuid, issue: String },
 }
 
 /// What turns the two tracks into the mixed file. [`mix::mix_tracks`] outside tests.
@@ -423,6 +426,9 @@ fn prepare_audio(
                         let outcome = mixer(&mic, &meeting, dir, &base).map_err(|e| e.to_string())?;
                         if let Some(path) = outcome.leftover_work_dir {
                             emit(UploadEvent::MixWorkFolderLeft { recording: id, path });
+                        }
+                        if let Some(issue) = outcome.mic_issue {
+                            emit(UploadEvent::MicTrackDamaged { recording: id, issue });
                         }
                         outcome.parts
                     }
@@ -1799,6 +1805,7 @@ mod tests {
                 pauses: vec![],
                 tracks,
                 mixed: vec![],
+                mic_gaps: vec![],
                 speaker_source: SpeakerSource::Captions,
                 warnings: vec![],
                 status: ManifestStatus::Complete,
@@ -1861,6 +1868,48 @@ mod tests {
             let files = files_on_disk(&f.dir, &m).unwrap();
             assert_eq!(kinds(&files), vec!["mic", "meeting", "speakers_vtt", "speakers_jsonl", "manifest"]);
             assert!(!f.dir.join(naming::mixed_file(BASE, 1)).exists());
+        }
+
+        /// What an older build wrote when the mic failed: `Interrupted`, with the failure texts.
+        fn marked_failed_by_the_mic(f: &Folder) -> RecordingManifest {
+            let mut m = f.manifest.clone();
+            m.status = ManifestStatus::Interrupted;
+            m.warnings = vec![
+                "mic stopped after a second device error: device unplugged".into(),
+                "mic track failed during the recording; it is silent from that point".into(),
+            ];
+            write_atomic(&f.manifest_path, &m).unwrap();
+            m
+        }
+
+        #[test]
+        fn a_recording_an_old_build_marked_failed_by_the_mic_is_mixed_and_uploads_the_mix() {
+            let f = folder();
+            let m = marked_failed_by_the_mic(&f);
+            let (out, events) = prepare(&f, m, &real_mix);
+            assert_eq!(out.status, ManifestStatus::Interrupted, "the status is left as it was written");
+            assert!(!events.iter().any(|e| matches!(e, UploadEvent::MixFailed { .. })), "{events:?}");
+            assert_eq!(out.mixed.len(), 1);
+            let files = files_on_disk(&f.dir, &out).unwrap();
+            assert_eq!(kinds(&files), vec!["mixed", "speakers_vtt", "speakers_jsonl", "manifest"]);
+        }
+
+        #[test]
+        fn a_mic_file_the_failure_cut_off_still_uploads_the_mix_and_says_so() {
+            let f = folder();
+            let m = marked_failed_by_the_mic(&f);
+            let mic = f.dir.join(&m.tracks.iter().find(|t| t.kind == TrackKind::Mic).unwrap().filename);
+            let bytes = fs::read(&mic).unwrap();
+            fs::write(&mic, &bytes[..bytes.len() / 2]).unwrap();
+
+            let (out, events) = prepare(&f, m, &real_mix);
+            assert!(!events.iter().any(|e| matches!(e, UploadEvent::MixFailed { .. })), "{events:?}");
+            assert!(
+                events.iter().any(|e| matches!(e, UploadEvent::MicTrackDamaged { issue, .. } if issue.contains("mic.ogg"))),
+                "{events:?}"
+            );
+            assert_eq!(out.mixed.len(), 1, "the meeting audio is not lost to a damaged mic file");
+            assert!(complete_parts(&f.dir, BASE).is_some());
         }
 
         #[test]

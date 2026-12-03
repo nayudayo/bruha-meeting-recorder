@@ -72,6 +72,10 @@ pub enum Note {
     MixFailed,
     /// Once per recording. `retrying` is false when the upload waits for the user.
     UploadFailed { retrying: bool },
+    /// Once per mic gap, when it opens. The retries inside the gap say nothing.
+    MicLost,
+    /// Once per mic gap, when the mic is back. `at` is the local time of day, `hh:mm`.
+    MicBack { device: Option<String>, at: String },
 }
 
 impl Note {
@@ -106,6 +110,9 @@ impl Note {
             Note::UploadFailed { retrying: false } => "Upload failed. Your files are safe on the \
                 Desktop. Open the Bruha Recorder menu to see why."
                 .into(),
+            Note::MicLost => "Mic disconnected. Recording continues.".into(),
+            Note::MicBack { device: Some(device), at } => format!("Mic back ({device}) at {at}."),
+            Note::MicBack { device: None, at } => format!("Mic back at {at}."),
         }
     }
 }
@@ -253,6 +260,8 @@ pub struct TrayStatus {
     pub alert: Option<Alert>,
     pub speaker_names: SpeakerNames,
     pub auto_start: bool,
+    /// The mic is down right now. The recording carries on without it and the tray says so.
+    pub mic_lost: bool,
 }
 
 struct TrackRun {
@@ -275,6 +284,18 @@ struct Active {
     speaker_events: usize,
     silence: Arc<AtomicBool>,
     silence_reported: bool,
+    /// Wall-clock start, to turn a gap's offset into the time of day shown in a notice.
+    started: DateTime<FixedOffset>,
+    /// Mic gaps already announced as lost / as back, so each is said once however often the mic
+    /// source retries.
+    mic_lost_told: usize,
+    mic_back_told: usize,
+}
+
+impl Active {
+    fn mic_counters(&self) -> Option<&Arc<Counters>> {
+        self.tracks.iter().find(|r| r.kind == TrackKind::Mic).map(|r| &r.counters)
+    }
 }
 
 fn track_name(kind: TrackKind) -> &'static str {
@@ -675,8 +696,47 @@ impl Engine {
             self.log.warn(&format!("recording={id} meeting audio is silent"));
             self.notifier.notify(Note::MeetingSilent);
         }
+        self.check_mic();
         if self.last_flush.elapsed() >= USAGE_FLUSH_EVERY {
             self.flush_usage();
+        }
+    }
+
+    /// Says each mic gap once when it opens and once when the mic is back, and keeps the gaps in
+    /// `recording.json` as they happen (so a crash still leaves them). The mic source retries on
+    /// its own thread; nothing it does between the two moments reaches here.
+    fn check_mic(&mut self) {
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        let Some(counters) = active.mic_counters() else {
+            return;
+        };
+        let gaps = counters.gaps();
+        let mut notes = Vec::new();
+        for (i, gap) in gaps.iter().enumerate() {
+            if i >= active.mic_lost_told {
+                active.mic_lost_told = i + 1;
+                notes.push(Note::MicLost);
+            }
+            if let Some(end) = gap.end.filter(|_| i >= active.mic_back_told) {
+                active.mic_back_told = i + 1;
+                let ms = end.saturating_duration_since(active.t0).as_millis() as i64;
+                let at = (active.started + chrono::Duration::milliseconds(ms)).format("%H:%M").to_string();
+                notes.push(Note::MicBack { device: gap.to_device.clone(), at });
+            }
+        }
+        if notes.is_empty() {
+            return;
+        }
+        active.manifest.mic_gaps = capture::manifest_gaps(&gaps, active.t0, Instant::now());
+        if let Err(e) = manifest::write_atomic(&active.manifest_path, &active.manifest) {
+            self.log.error(&format!("manifest not updated: {e}"));
+        }
+        let id = active.manifest.client_recording_id;
+        for note in notes {
+            self.log.warn(&format!("recording={id} {}", note.text()));
+            self.notifier.notify(note);
         }
     }
 
@@ -715,6 +775,11 @@ impl Engine {
             alert,
             speaker_names,
             auto_start: self.settings.meet_auto_start,
+            mic_lost: self
+                .active
+                .as_ref()
+                .and_then(Active::mic_counters)
+                .is_some_and(|c| c.gaps().last().is_some_and(|g| g.end.is_none())),
         }
     }
 
@@ -766,6 +831,7 @@ impl Engine {
             pauses: vec![],
             tracks: vec![],
             mixed: vec![],
+            mic_gaps: vec![],
             speaker_source: SpeakerSource::None,
             warnings: warning.into_iter().collect(),
             status: ManifestStatus::Recording,
@@ -851,6 +917,9 @@ impl Engine {
             speaker_events: 0,
             silence,
             silence_reported: false,
+            started,
+            mic_lost_told: 0,
+            mic_back_told: 0,
         });
         Ok(())
     }
@@ -931,10 +1000,22 @@ impl Engine {
         let mut mic = Vec::new();
         let mut meeting = Vec::new();
         let mut failures = Vec::new();
+        let mut mic_gaps = Vec::new();
         let mut timed_out = false;
         for run in active.tracks {
             let name = track_name(run.kind);
             let overruns = run.counters.overruns.load(Ordering::SeqCst);
+            // A gap still open now ends at the stop time.
+            let gaps = capture::manifest_gaps(&run.counters.gaps(), active.t0, stop_at);
+            match run.kind {
+                TrackKind::Mic => mic_gaps = gaps,
+                TrackKind::Meeting => warnings.extend(gaps.iter().map(|g| {
+                    format!(
+                        "meeting audio device was unavailable from {} ms to {} ms; the gap is silence",
+                        g.start_ms, g.end_ms
+                    )
+                })),
+            }
             match join_bounded(run.consumer, limit) {
                 Some((files, failure)) => {
                     failures.extend(failure);
@@ -978,6 +1059,7 @@ impl Engine {
         ]
         .concat();
         manifest.pauses = active.clock.pauses();
+        manifest.mic_gaps = mic_gaps;
         manifest.warnings.extend(warnings);
         manifest.warnings.extend(failures.iter().cloned());
         manifest.speaker_source = if speaker_files.is_some() {
@@ -1032,7 +1114,9 @@ impl Engine {
 mod tests {
     use super::*;
     use capture::CaptureError;
+    use capture::recover::{Backend, Device as RecoverDevice, Policy, StreamEvent, SupervisedSource};
     use recorder_core::messages::parse_line;
+    use recorder_core::mix::{self, PartsDecoder};
     use uuid::Uuid;
 
     #[derive(Default)]
@@ -1099,11 +1183,113 @@ mod tests {
         }
     }
 
+    /// A 440 Hz tone in 20 ms blocks, until dropped. A tone (not a constant) so the Opus encoder
+    /// keeps it and a test can tell sound from the silence of a gap.
+    struct ToneStream {
+        run: Arc<AtomicBool>,
+        worker: Option<JoinHandle<()>>,
+    }
+
+    impl ToneStream {
+        fn start(sink: BlockSink) -> Self {
+            let run = Arc::new(AtomicBool::new(true));
+            let flag = run.clone();
+            let worker = thread::spawn(move || {
+                let mut n: usize = 0;
+                while flag.load(Ordering::SeqCst) {
+                    let samples = (0..960)
+                        .map(|i| 0.3 * ((n + i) as f32 * 2.0 * std::f32::consts::PI * 440.0 / 48_000.0).sin())
+                        .collect();
+                    n += 960;
+                    sink.send(AudioBlock { samples, captured_at: Instant::now() });
+                    thread::sleep(Duration::from_millis(20));
+                }
+            });
+            Self { run, worker: Some(worker) }
+        }
+    }
+
+    impl Drop for ToneStream {
+        fn drop(&mut self) {
+            self.run.store(false, Ordering::SeqCst);
+            if let Some(w) = self.worker.take() {
+                let _ = w.join();
+            }
+        }
+    }
+
+    fn mic_device(name: &str) -> RecoverDevice {
+        RecoverDevice { id: format!("id-{name}"), name: name.into() }
+    }
+
+    /// What a test does to the mic while the recording runs: unplug it, plug another in, make its
+    /// stream fail.
+    #[derive(Clone)]
+    struct MicHandle {
+        default: Arc<Mutex<Option<RecoverDevice>>>,
+        events: Arc<Mutex<Option<capture::Sender<StreamEvent>>>>,
+    }
+
+    impl MicHandle {
+        fn new(name: &str) -> Self {
+            Self { default: Arc::new(Mutex::new(Some(mic_device(name)))), events: Arc::new(Mutex::new(None)) }
+        }
+
+        /// The default input from now on; `None` is no microphone at all.
+        fn plug(&self, name: Option<&str>) {
+            *self.default.lock().unwrap() = name.map(mic_device);
+        }
+
+        fn fail(&self, reason: &str) {
+            let tx = self.events.lock().unwrap().clone().expect("the mic stream was opened");
+            tx.send(StreamEvent::Fatal(reason.into())).unwrap();
+        }
+    }
+
+    /// A tone source for `kind`. The mic one is steered by the test; the meeting one never fails.
+    struct TestMic(MicHandle, TrackKind);
+
+    impl Backend for TestMic {
+        type Stream = ToneStream;
+
+        fn noun(&self) -> &'static str {
+            "microphone"
+        }
+
+        fn track(&self) -> TrackKind {
+            self.1
+        }
+
+        fn open(
+            &mut self,
+            sink: &BlockSink,
+            events: &capture::Sender<StreamEvent>,
+        ) -> capture::Result<(ToneStream, Option<RecoverDevice>)> {
+            let Some(device) = self.0.default.lock().unwrap().clone() else {
+                return Err(CaptureError::NoMicrophone);
+            };
+            *self.0.events.lock().unwrap() = Some(events.clone());
+            Ok((ToneStream::start(sink.clone()), Some(device)))
+        }
+
+        fn default_device(&mut self) -> Option<RecoverDevice> {
+            self.0.default.lock().unwrap().clone()
+        }
+    }
+
+    const FAST_MIC: Policy = Policy {
+        first_retry: Duration::from_millis(10),
+        max_retry: Duration::from_millis(40),
+        poll_every: Duration::from_millis(30),
+    };
+
     struct Fakes {
         system_level: f32,
         starts: Arc<AtomicU64>,
         mic_fails: bool,
         system_fails: bool,
+        /// A mic that goes through the real recovery worker, steered by the test.
+        mic: Option<MicHandle>,
     }
 
     impl SourceFactory for Fakes {
@@ -1111,12 +1297,20 @@ mod tests {
             if self.mic_fails {
                 return Err(CaptureError::NoMicrophone.to_string());
             }
+            if let Some(handle) = &self.mic {
+                return Ok(Box::new(SupervisedSource::with_policy(TestMic(handle.clone(), TrackKind::Mic), FAST_MIC)));
+            }
             Ok(Fake::boxed(TrackKind::Mic, 0.2, &self.starts))
         }
 
         fn system(&self) -> Result<Box<dyn AudioSource>, String> {
             if self.system_fails {
                 return Err("no sound server".into());
+            }
+            if self.mic.is_some() {
+                // Tests that steer the mic also want a meeting track whose sound survives the codec.
+                let speakers = TestMic(MicHandle::new("Speakers"), TrackKind::Meeting);
+                return Ok(Box::new(SupervisedSource::with_policy(speakers, FAST_MIC)));
             }
             Ok(Fake::boxed(TrackKind::Meeting, self.system_level, &self.starts))
         }
@@ -1139,7 +1333,8 @@ mod tests {
             .join(format!("rc-engine-{}", Uuid::new_v4()))
             .join("Meeting Recordings");
         let starts = Arc::new(AtomicU64::new(0));
-        let mut fakes = Fakes { system_level: 0.2, starts: starts.clone(), mic_fails: false, system_fails: false };
+        let mut fakes =
+            Fakes { system_level: 0.2, starts: starts.clone(), mic_fails: false, system_fails: false, mic: None };
         tweak(&mut fakes);
         let notes = Arc::new(Notes::default());
         let mut engine = Engine::new(root.clone(), settings, Box::new(fakes), notes.clone(), Logger::default());
@@ -1664,6 +1859,243 @@ mod tests {
         let on_disk = Usage::load(&usage).unwrap();
         assert_eq!(on_disk.total("recordings_stopped.manual"), 1);
         cleanup(&rig);
+    }
+
+    // ---- mic failure and mic-switch recovery -------------------------------------------------
+
+    /// Ticks the engine (as the app does about once a second) until `ok` holds.
+    fn until_ticking(rig: &mut Rig, what: &str, ok: impl Fn(&Rig) -> bool) {
+        let limit = Instant::now() + Duration::from_secs(15);
+        loop {
+            rig.engine.tick();
+            if ok(rig) {
+                return;
+            }
+            assert!(Instant::now() < limit, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn tick_for(rig: &mut Rig, ms: u64) {
+        let end = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < end {
+            rig.engine.tick();
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn is_back(n: &Note) -> bool {
+        matches!(n, Note::MicBack { .. })
+    }
+
+    fn count(rig: &Rig, pick: impl Fn(&Note) -> bool) -> usize {
+        rig.notes.all().iter().filter(|n| pick(n)).count()
+    }
+
+    /// Every sample of a track's parts, as the mixer decodes them.
+    fn decode_parts(parts: &[PathBuf]) -> Vec<f32> {
+        let mut decoder = PartsDecoder::new(parts);
+        let mut all = Vec::new();
+        loop {
+            let block = decoder.next_block(48_000).unwrap();
+            if block.is_empty() {
+                return all;
+            }
+            all.extend(block);
+        }
+    }
+
+    fn rms(pcm: &[f32], from_ms: u64, to_ms: u64) -> f32 {
+        let (from, to) = ((from_ms * 48) as usize, ((to_ms * 48) as usize).min(pcm.len()));
+        assert!(from < to, "empty window {from_ms}..{to_ms} ms of {} samples", pcm.len());
+        (pcm[from..to].iter().map(|s| s * s).sum::<f32>() / (to - from) as f32).sqrt()
+    }
+
+    fn track_parts(dir: &Path, m: &RecordingManifest, kind: TrackKind) -> Vec<PathBuf> {
+        m.tracks.iter().filter(|t| t.kind == kind).map(|t| dir.join(&t.filename)).collect()
+    }
+
+    #[test]
+    fn a_mic_that_fails_and_returns_keeps_the_recording_complete_and_the_gap_is_silence() {
+        let mic = MicHandle::new("USB mic");
+        let mut rig = rig_with(consented(), |f| f.mic = Some(mic.clone()));
+        rig.engine.manual_start();
+        tick_for(&mut rig, 500);
+
+        mic.plug(None);
+        mic.fail("device unplugged");
+        until_ticking(&mut rig, "the lost notice", |r| r.notes.all().contains(&Note::MicLost));
+        assert!(rig.engine.status().mic_lost, "the tray line shows the open gap");
+        tick_for(&mut rig, 700);
+
+        mic.plug(Some("Headset"));
+        until_ticking(&mut rig, "the back notice", |r| r.notes.all().iter().any(is_back));
+        assert!(!rig.engine.status().mic_lost, "and goes when the mic is back");
+        tick_for(&mut rig, 500);
+        rig.engine.handle(Event::Stop);
+
+        let dir = only_folder(&rig.root);
+        let m = read_manifest(&dir);
+        assert_eq!(m.status, ManifestStatus::Complete, "{:?}", m.warnings);
+        assert!(!m.warnings.iter().any(|w| w.contains("failed") || w.contains("stopped after")), "{:?}", m.warnings);
+        assert_eq!(m.mic_gaps.len(), 1, "{:?}", m.mic_gaps);
+        let gap = &m.mic_gaps[0];
+        assert_eq!(gap.from_device.as_deref(), Some("USB mic"));
+        assert_eq!(gap.to_device.as_deref(), Some("Headset"));
+        assert_eq!(gap.reason, "device unplugged");
+        assert!(gap.end_ms >= gap.start_ms + 600, "{gap:?}");
+
+        let mic_pcm = decode_parts(&track_parts(&dir, &m, TrackKind::Mic));
+        let meeting_pcm = decode_parts(&track_parts(&dir, &m, TrackKind::Meeting));
+        let near = |a: usize, b: usize| a.abs_diff(b) <= 4_800;
+        assert!(near(mic_pcm.len(), meeting_pcm.len()), "{} vs {}", mic_pcm.len(), meeting_pcm.len());
+        assert!(rms(&mic_pcm, 100, gap.start_ms - 100) > 0.1, "the mic before the gap is sound");
+        assert!(rms(&mic_pcm, gap.start_ms + 150, gap.end_ms - 150) < 0.001, "the gap is silence");
+        assert!(rms(&mic_pcm, gap.end_ms + 150, m.duration_ms - 100) > 0.1, "the mic after it is sound");
+        assert!(rms(&meeting_pcm, gap.start_ms + 150, gap.end_ms - 150) > 0.1, "the meeting never stopped");
+
+        let base = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let manifest_path = dir.join(naming::manifest_file(&base));
+        recorder_core::upload::mix_recording(&manifest_path, &mut |_| {}).unwrap();
+        let mixed = decode_parts(&mix::complete_parts(&dir, &base).expect("a mixed file"));
+        assert!(near(mixed.len(), meeting_pcm.len()), "mixed {} vs meeting {}", mixed.len(), meeting_pcm.len());
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn a_device_change_mid_recording_reopens_on_the_new_default_without_ending_anything() {
+        let mic = MicHandle::new("USB mic");
+        let mut rig = rig_with(consented(), |f| f.mic = Some(mic.clone()));
+        rig.engine.manual_start();
+        tick_for(&mut rig, 300);
+
+        mic.plug(Some("Headset"));
+        until_ticking(&mut rig, "the back notice", |r| r.notes.all().iter().any(is_back));
+        tick_for(&mut rig, 300);
+        rig.engine.handle(Event::Stop);
+
+        let m = read_manifest(&only_folder(&rig.root));
+        assert_eq!(m.status, ManifestStatus::Complete);
+        assert_eq!(m.mic_gaps.len(), 1);
+        assert_eq!(m.mic_gaps[0].from_device.as_deref(), Some("USB mic"));
+        assert_eq!(m.mic_gaps[0].to_device.as_deref(), Some("Headset"));
+        assert!(m.mic_gaps[0].reason.contains("Headset"), "{:?}", m.mic_gaps[0]);
+        let backs: Vec<Note> = rig.notes.all().into_iter().filter(is_back).collect();
+        assert!(matches!(&backs[0], Note::MicBack { device: Some(d), .. } if d == "Headset"), "{backs:?}");
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn no_mic_back_before_stop_completes_the_recording_with_the_gap_closed_at_the_stop_time() {
+        let mic = MicHandle::new("USB mic");
+        let mut rig = rig_with(consented(), |f| f.mic = Some(mic.clone()));
+        rig.engine.manual_start();
+        tick_for(&mut rig, 400);
+        mic.plug(None);
+        mic.fail("device unplugged");
+        until_ticking(&mut rig, "the lost notice", |r| r.notes.all().contains(&Note::MicLost));
+        tick_for(&mut rig, 600);
+        rig.engine.handle(Event::Stop);
+
+        let dir = only_folder(&rig.root);
+        let m = read_manifest(&dir);
+        assert_eq!(m.status, ManifestStatus::Complete, "{:?}", m.warnings);
+        assert_eq!(m.mic_gaps.len(), 1);
+        let gap = &m.mic_gaps[0];
+        assert_eq!(gap.to_device, None, "it never came back");
+        assert!(gap.end_ms >= m.duration_ms.saturating_sub(100), "{gap:?} vs duration {}", m.duration_ms);
+        assert!(gap.end_ms > gap.start_ms);
+        assert_eq!(count(&rig, is_back), 0);
+
+        let mic_pcm = decode_parts(&track_parts(&dir, &m, TrackKind::Mic));
+        let meeting_pcm = decode_parts(&track_parts(&dir, &m, TrackKind::Meeting));
+        assert!(mic_pcm.len().abs_diff(meeting_pcm.len()) <= 4_800, "the mic track runs to the stop");
+        assert!(rms(&mic_pcm, gap.start_ms + 150, gap.end_ms.min(m.duration_ms) - 50) < 0.001);
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn each_gap_is_said_once_however_many_times_the_mic_retries_and_each_return_once() {
+        let mic = MicHandle::new("USB mic");
+        let mut rig = rig_with(consented(), |f| f.mic = Some(mic.clone()));
+        rig.engine.manual_start();
+        tick_for(&mut rig, 300);
+
+        mic.plug(None);
+        mic.fail("first");
+        until_ticking(&mut rig, "the first lost notice", |r| count(r, |n| *n == Note::MicLost) == 1);
+        // The source retries every 10-40 ms for a second, and the engine ticks all along.
+        tick_for(&mut rig, 1_000);
+        assert_eq!(count(&rig, |n| *n == Note::MicLost), 1, "no notice per retry");
+        assert_eq!(count(&rig, is_back), 0);
+
+        mic.plug(Some("USB mic"));
+        until_ticking(&mut rig, "the first back notice", |r| count(r, is_back) == 1);
+        tick_for(&mut rig, 300);
+        assert_eq!(count(&rig, is_back), 1);
+
+        mic.fail("second");
+        until_ticking(&mut rig, "the second gap to close", |r| count(r, is_back) == 2);
+        tick_for(&mut rig, 300);
+        assert_eq!(count(&rig, |n| *n == Note::MicLost), 2, "a new gap, a new notice");
+        assert_eq!(count(&rig, is_back), 2);
+        rig.engine.handle(Event::Stop);
+
+        let m = read_manifest(&only_folder(&rig.root));
+        assert_eq!(m.mic_gaps.len(), 2);
+        assert_eq!(m.mic_gaps.iter().map(|g| g.reason.as_str()).collect::<Vec<_>>(), ["first", "second"]);
+        assert_eq!(m.status, ManifestStatus::Complete);
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn a_gap_that_opens_and_closes_is_in_the_manifest_before_the_recording_stops() {
+        let mic = MicHandle::new("USB mic");
+        let mut rig = rig_with(consented(), |f| f.mic = Some(mic.clone()));
+        rig.engine.manual_start();
+        tick_for(&mut rig, 300);
+        mic.fail("blip");
+        until_ticking(&mut rig, "the back notice", |r| r.notes.all().iter().any(is_back));
+        // A crash now would leave this file behind: the gap must already be in it.
+        let live = read_manifest(&only_folder(&rig.root));
+        assert_eq!(live.status, ManifestStatus::Recording);
+        assert_eq!(live.mic_gaps.len(), 1);
+        assert_eq!(live.mic_gaps[0].reason, "blip");
+        rig.engine.handle(Event::Stop);
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn a_recording_with_a_healthy_mic_has_no_gaps_and_no_mic_notices() {
+        let mic = MicHandle::new("USB mic");
+        let mut rig = rig_with(consented(), |f| f.mic = Some(mic.clone()));
+        rig.engine.manual_start();
+        tick_for(&mut rig, 400);
+        assert!(!rig.engine.status().mic_lost);
+        rig.engine.handle(Event::Stop);
+        let m = read_manifest(&only_folder(&rig.root));
+        assert!(m.mic_gaps.is_empty());
+        assert_eq!(count(&rig, |n| *n == Note::MicLost || is_back(n)), 0);
+        let json = fs::read_to_string(
+            fs::read_dir(only_folder(&rig.root))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.to_string_lossy().ends_with("recording.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!json.contains("mic_gaps"), "an ordinary recording.json is unchanged");
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn the_mic_notices_use_the_documented_texts() {
+        assert_eq!(Note::MicLost.text(), "Mic disconnected. Recording continues.");
+        assert_eq!(
+            Note::MicBack { device: Some("MacBook Pro Microphone".into()), at: "12:04".into() }.text(),
+            "Mic back (MacBook Pro Microphone) at 12:04."
+        );
+        assert_eq!(Note::MicBack { device: None, at: "12:04".into() }.text(), "Mic back at 12:04.");
     }
 
     #[test]

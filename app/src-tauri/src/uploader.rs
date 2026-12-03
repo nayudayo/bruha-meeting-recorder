@@ -56,6 +56,9 @@ fn on_upload_event(env: &dyn UploadEnv, noted: &MixNotices, event: UploadEvent) 
             "mix work folder of recording {recording} could not be removed: {}",
             path.display()
         )),
+        UploadEvent::MicTrackDamaged { recording, issue } => log.warn(&format!(
+            "mic_track_damaged recording={recording} the mix has silence for the rest of the mic: {issue}"
+        )),
     }
 }
 
@@ -544,6 +547,7 @@ mod tests {
                 track(TrackKind::Meeting, format!("{base} - meeting.ogg")),
             ],
             mixed: vec![],
+            mic_gaps: vec![],
             speaker_source: SpeakerSource::None,
             warnings: vec![],
             status: ManifestStatus::Complete,

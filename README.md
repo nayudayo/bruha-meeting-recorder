@@ -137,6 +137,17 @@ Desktop/Meeting Recordings/<date time title>/
 
 **If mixing fails.** The app uploads the mic and meeting tracks as before, writes the reason to the log (`mix_failed`) and shows "Couldn't mix the audio. Uploading the two tracks instead." A recording is never lost because of the mixer. `recorder-cli upload` does the same mix first and prints a line when it mixes or falls back.
 
+**If the mic fails or you change mics.** The recording keeps going and the meeting track is never touched. The app reopens the mic for as long as the recording runs. It waits a moment, tries again, and backs off to one try every 5 seconds. It records from whichever input is the default when it gets through, so the old mic coming back and a switch to a headset both work. The time the mic was down is silence in the mic track, so both tracks stay on one clock and the mix stays aligned. Each stretch is one entry under `mic_gaps` in `recording.json` (`start_ms`, `end_ms`, `from_device`, `to_device`, `reason`, in milliseconds from the start) and the recording stays `Complete`. A gap still open at Stop ends at the stop time, with no `to_device`. You get one notice when the mic goes ("Mic disconnected. Recording continues.") and one when it's back ("Mic back (Headset) at 12:04."), never one per retry. The tray menu shows "⚠ Mic disconnected, still recording" while it's down.
+
+How each OS tells the app the device changed:
+- **macOS:** cpal's Core Audio host listens for the default input changing and for the device going away. A new default moves the stream by itself; the app notes it and makes no gap. A device that goes away ends the stream, and the app reopens it.
+- **Windows:** cpal's WASAPI host registers an `IMMNotificationClient`. It ends the stream when the default changes or the device is removed, and the app reopens it.
+- **Linux:** cpal's ALSA host has no listener. The app reopens when the stream errors, and it asks for the default input every 2 seconds and reopens when it has changed.
+
+On every OS the 2-second check is a safety net for a change the host did not report. Real device switching on a Mac, Windows and Linux machine is not verified yet; the tests drive the same worker with a fake device.
+
+**Recordings an older build marked failed by the mic.** Before this, a second device error ended the mic for good and wrote "mic stopped after a second device error: …" and "mic track failed during the recording; it is silent from that point" into `warnings`. Those folders are whole: the mic track runs to the stop and is silent from the failure. Nothing in the mixer or the upload checks `status`, so they mix and upload like any other, and the Library lists them as interrupted. If a mic file is missing or was cut off (a crash during the failure), the mix keeps the meeting audio and the mic up to the cut, is silent for the rest, and the log says `mic_track_damaged`. A damaged meeting file, or a recording with nothing decodable at all, still fails to mix.
+
 **Desktop sync.** If iCloud Drive's Desktop & Documents, or OneDrive's Desktop backup, is on, these files sync to the cloud too. They're audio of other people, so turn that off for the Desktop if you don't want them there.
 
 The app keeps its own files under the identifier `com.bruha.recorder`:

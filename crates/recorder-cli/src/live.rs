@@ -243,6 +243,9 @@ pub fn capture(
             .join()
             .map_err(|_| format!("{name} writer thread panicked"))?;
         captured.warnings.extend(run.counters.take_notes());
+        if run.kind == TrackKind::Mic {
+            captured.mic_gaps = capture::manifest_gaps(&run.counters.gaps(), t0, t0 + track_end);
+        }
         let overruns = run.counters.overruns.load(Ordering::SeqCst);
         if overruns > 0 {
             captured.warnings.push(format!(

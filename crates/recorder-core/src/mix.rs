@@ -40,6 +40,10 @@ pub enum MixError {
     },
     #[error("{path} cannot be decoded: {reason}")]
     Corrupt { path: PathBuf, reason: String },
+    /// The file ends early: empty, or cut in the middle of a page. What a crash or a killed writer
+    /// leaves. Unlike [`MixError::Corrupt`] nothing in it is wrong, it is just not all there.
+    #[error("{path} is cut off: {reason}")]
+    Truncated { path: PathBuf, reason: String },
     #[error("writing the mixed file failed: {0}")]
     Encode(#[from] crate::Error),
 }
@@ -50,6 +54,9 @@ pub enum MixError {
 pub struct MixOutcome {
     pub parts: Vec<PathBuf>,
     pub leftover_work_dir: Option<PathBuf>,
+    /// Set when the mic track was missing or cut off and the mix carries silence for the rest of
+    /// it. The mix itself is whole: the meeting track and the mic up to the cut are in it.
+    pub mic_issue: Option<String>,
 }
 
 pub fn mix_tracks(
@@ -82,9 +89,11 @@ pub fn mix_tracks_with_opts(
     fs::create_dir_all(&work).map_err(|e| MixError::Io { path: work.clone(), source: e })?;
 
     let written = encode_mix(mic_parts, meeting_parts, &work, base, opts)
-        .and_then(|staged| publish(&staged, out_dir, base));
+        .and_then(|(staged, mic_issue)| publish(&staged, out_dir, base).map(|parts| (parts, mic_issue)));
     match written {
-        Ok(parts) => Ok(MixOutcome { parts, leftover_work_dir: remove_work_dir(&work) }),
+        Ok((parts, mic_issue)) => {
+            Ok(MixOutcome { parts, leftover_work_dir: remove_work_dir(&work), mic_issue })
+        }
         Err(e) => {
             // The mix error is the one worth reporting; the next mix clears a leftover folder.
             let _ = fs::remove_dir_all(&work);
@@ -114,17 +123,22 @@ fn clear_stale_work_dirs(out_dir: &Path) {
     }
 }
 
+/// Mixes into `work`. The mic track is read leniently: a mic file that is missing or cut off ends
+/// that track where it stops and the rest of it is silence, because a mic failure (or a crash
+/// during one) must not cost the meeting audio. The meeting track is strict. When nothing at all
+/// could be decoded the mic's own error is returned, so the failure names the file.
 fn encode_mix(
     mic_parts: &[PathBuf],
     meeting_parts: &[PathBuf],
     work: &Path,
     base: &str,
     opts: EncoderOpts,
-) -> Result<Vec<PathBuf>, MixError> {
-    let mut mic = TrackReader::new(mic_parts);
+) -> Result<(Vec<PathBuf>, Option<String>), MixError> {
+    let mut mic = TrackReader::lenient(mic_parts);
     let mut meeting = TrackReader::new(meeting_parts);
     let mut roller = PartRoller::new(work, base, TrackKind::Mic, opts);
     let mut mixed = Vec::with_capacity(BLOCK_SAMPLES);
+    let mut total = 0usize;
     loop {
         mic.fill(BLOCK_SAMPLES)?;
         meeting.fill(BLOCK_SAMPLES)?;
@@ -141,8 +155,16 @@ fn encode_mix(
         mic.consume(n);
         meeting.consume(n);
         roller.write(&mixed)?;
+        total += n;
     }
-    Ok(roller.finish()?.into_iter().map(|f| f.path).collect())
+    if total == 0 {
+        if let Some(damage) = mic.damage.take() {
+            return Err(damage);
+        }
+    }
+    let mic_issue = mic.damage.as_ref().map(ToString::to_string);
+    let staged = roller.finish()?.into_iter().map(|f| f.path).collect();
+    Ok((staged, mic_issue))
 }
 
 /// Puts the staged parts under their final names. The completion marker goes first (an old set
@@ -221,6 +243,29 @@ fn limit(x: f32) -> f32 {
     (LIMIT_KNEE + span * ((magnitude - LIMIT_KNEE) / span).tanh()).copysign(x)
 }
 
+/// An Ogg page header is 27 bytes; a file shorter than that holds no page.
+const OGG_PAGE_HEADER_LEN: u64 = 27;
+
+/// A read error from the Ogg layer. A file that ends in the middle of a page is `Truncated`; any
+/// other error (a wrong checksum, junk where a page should be) is `Corrupt`.
+fn read_error(path: &Path, e: ogg::reading::OggReadError) -> MixError {
+    match e {
+        ogg::reading::OggReadError::ReadError(io) if io.kind() == std::io::ErrorKind::UnexpectedEof => {
+            MixError::Truncated { path: path.to_path_buf(), reason: "the file ends in the middle of a page".into() }
+        }
+        other => MixError::Corrupt { path: path.to_path_buf(), reason: other.to_string() },
+    }
+}
+
+/// What a lenient track reader forgives: a part that is missing or cut off.
+fn is_forgivable(e: &MixError) -> bool {
+    match e {
+        MixError::Truncated { .. } => true,
+        MixError::Io { source, .. } => source.kind() == std::io::ErrorKind::NotFound,
+        _ => false,
+    }
+}
+
 /// One Opus-in-Ogg part, decoded packet by packet.
 struct PartReader {
     path: PathBuf,
@@ -235,12 +280,24 @@ impl PartReader {
     fn open(path: &Path) -> Result<Self, MixError> {
         let file = File::open(path).map_err(|e| MixError::Io { path: path.to_path_buf(), source: e })?;
         let corrupt = |reason: String| MixError::Corrupt { path: path.to_path_buf(), reason };
+        let cut = |reason: &str| MixError::Truncated { path: path.to_path_buf(), reason: reason.into() };
+        let len = file.metadata().map_err(|e| MixError::Io { path: path.to_path_buf(), source: e })?.len();
+        if len == 0 {
+            return Err(cut("the file is empty"));
+        }
+        if len < OGG_PAGE_HEADER_LEN {
+            // Short, and either the start of a page (cut off) or junk (corrupt, as before).
+            let bytes = fs::read(path).map_err(|e| MixError::Io { path: path.to_path_buf(), source: e })?;
+            if bytes.starts_with(b"OggS") || b"OggS".starts_with(&bytes) {
+                return Err(cut("the file ends before its first page is complete"));
+            }
+        }
         let mut packets = PacketReader::new(BufReader::new(file));
 
         let head = packets
             .read_packet()
-            .map_err(|e| corrupt(e.to_string()))?
-            .ok_or_else(|| corrupt("the file holds no Ogg packets".into()))?;
+            .map_err(|e| read_error(path, e))?
+            .ok_or_else(|| cut("the file holds no Ogg packets"))?;
         if head.data.len() < OPUS_HEAD_MIN_LEN || &head.data[..8] != b"OpusHead" {
             return Err(corrupt("the first packet is not an OpusHead".into()));
         }
@@ -251,8 +308,8 @@ impl PartReader {
 
         let tags = packets
             .read_packet()
-            .map_err(|e| corrupt(e.to_string()))?
-            .ok_or_else(|| corrupt("the file ends after OpusHead".into()))?;
+            .map_err(|e| read_error(path, e))?
+            .ok_or_else(|| cut("the file ends after OpusHead"))?;
         if !tags.data.starts_with(b"OpusTags") {
             return Err(corrupt("the second packet is not an OpusTags".into()));
         }
@@ -265,7 +322,7 @@ impl PartReader {
     /// Pre-skip is dropped from the front; the end-of-stream granule trims the padded last frame.
     fn next_into(&mut self, out: &mut Vec<f32>) -> Result<bool, MixError> {
         let corrupt = |path: &Path, reason: String| MixError::Corrupt { path: path.to_path_buf(), reason };
-        let Some(packet) = self.packets.read_packet().map_err(|e| corrupt(&self.path, e.to_string()))? else {
+        let Some(packet) = self.packets.read_packet().map_err(|e| read_error(&self.path, e))? else {
             return Ok(false);
         };
         let mut frame = [0.0f32; MAX_FRAME_SAMPLES];
@@ -305,15 +362,37 @@ struct TrackReader {
     pending: std::vec::IntoIter<PathBuf>,
     current: Option<PartReader>,
     buf: Vec<f32>,
+    /// A lenient reader ends the track at a missing or cut-off part instead of failing.
+    lenient: bool,
+    /// Why a lenient reader ended its track early.
+    damage: Option<MixError>,
 }
 
 impl TrackReader {
     fn new(paths: &[PathBuf]) -> Self {
-        Self { pending: paths.to_vec().into_iter(), current: None, buf: Vec::new() }
+        Self { pending: paths.to_vec().into_iter(), current: None, buf: Vec::new(), lenient: false, damage: None }
+    }
+
+    /// Like [`TrackReader::new`], but a missing or cut-off part ends the track there. The samples
+    /// decoded before it are kept; the rest of the track is whatever the caller pads it with.
+    fn lenient(paths: &[PathBuf]) -> Self {
+        Self { lenient: true, ..Self::new(paths) }
     }
 
     /// Decodes until `buf` holds at least `want` samples or the track ends.
     fn fill(&mut self, want: usize) -> Result<(), MixError> {
+        match self.fill_parts(want) {
+            Err(e) if self.lenient && is_forgivable(&e) => {
+                self.damage = Some(e);
+                self.current = None;
+                self.pending = Vec::new().into_iter();
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
+    fn fill_parts(&mut self, want: usize) -> Result<(), MixError> {
         while self.buf.len() < want {
             if self.current.is_none() {
                 let Some(path) = self.pending.next() else {
@@ -721,6 +800,178 @@ mod tests {
         std::fs::write(&mic[0], bytes).unwrap();
 
         let err = mix_tracks(&mic, &[], &out, "rec").unwrap_err();
+        assert!(matches!(&err, MixError::Corrupt { path, .. } if path == &mic[0]), "{err}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Cuts `path` inside the page that starts last before byte `around`: what a crash or a
+    /// killed writer leaves.
+    fn cut_inside_a_page(path: &Path, around: usize) {
+        let bytes = std::fs::read(path).unwrap();
+        let page = bytes[..around].windows(4).rposition(|w| w == b"OggS").expect("a page before the cut");
+        std::fs::write(path, &bytes[..(page + 40).min(bytes.len() - 1)]).unwrap();
+    }
+
+    fn mic_and_meeting(seconds: usize) -> (PathBuf, PathBuf, PathBuf, Vec<PathBuf>, Vec<PathBuf>) {
+        let (root, input, out) = dirs();
+        let mic = write_track(&input, TrackKind::Mic, &tone(440.0, 0.3, seconds * RATE), EncoderOpts::default());
+        let meeting = write_track(&input, TrackKind::Meeting, &tone(1000.0, 0.3, seconds * RATE), EncoderOpts::default());
+        (root, input, out, mic, meeting)
+    }
+
+    #[test]
+    fn a_mic_cut_off_inside_a_page_is_silence_for_the_rest() {
+        let (root, _input, out, mic, meeting) = mic_and_meeting(3);
+        let size = std::fs::metadata(&mic[0]).unwrap().len() as usize;
+        cut_inside_a_page(&mic[0], size * 3 / 5);
+
+        let outcome = super::mix_tracks(&mic, &meeting, &out, "rec").unwrap();
+        let pcm = decode(&outcome.parts);
+        assert_eq!(pcm.len(), 3 * RATE, "the mix keeps the meeting's length");
+        assert!(amplitude_at(&pcm[..RATE / 3], 440.0) > PRESENT, "the mic before the cut is kept");
+        assert!(amplitude_at(&pcm[2 * RATE..], 440.0) < ABSENT, "the mic after the cut is silence");
+        assert!(amplitude_at(&pcm[2 * RATE..], 1000.0) > PRESENT, "the meeting plays to the end");
+        let issue = outcome.mic_issue.expect("the cut is reported, not skipped");
+        assert!(issue.contains("in - mic.ogg"), "{issue}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_mic_cut_off_inside_its_first_page_is_silence() {
+        let (root, _input, out, mic, meeting) = mic_and_meeting(2);
+        let bytes = std::fs::read(&mic[0]).unwrap();
+        std::fs::write(&mic[0], &bytes[..30]).unwrap();
+
+        let outcome = super::mix_tracks(&mic, &meeting, &out, "rec").unwrap();
+        let pcm = decode(&outcome.parts);
+        assert_eq!(pcm.len(), 2 * RATE);
+        assert!(amplitude_at(&pcm, 440.0) < ABSENT);
+        assert!(amplitude_at(&pcm, 1000.0) > PRESENT);
+        assert!(outcome.mic_issue.is_some());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_mic_file_with_no_bytes_is_silence() {
+        let (root, input, out) = dirs();
+        let meeting = write_track(&input, TrackKind::Meeting, &tone(1000.0, 0.3, 2 * RATE), EncoderOpts::default());
+        let empty = input.join("in - mic.ogg");
+        std::fs::write(&empty, b"").unwrap();
+
+        let outcome = super::mix_tracks(std::slice::from_ref(&empty), &meeting, &out, "rec").unwrap();
+        let pcm = decode(&outcome.parts);
+        assert_eq!(pcm.len(), 2 * RATE);
+        assert!(amplitude_at(&pcm, 1000.0) > PRESENT);
+        assert!(outcome.mic_issue.expect("reported").contains("empty"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_missing_mic_file_is_silence() {
+        let (root, input, out) = dirs();
+        let meeting = write_track(&input, TrackKind::Meeting, &tone(1000.0, 0.3, 2 * RATE), EncoderOpts::default());
+        let gone = input.join("gone - mic.ogg");
+
+        let outcome = super::mix_tracks(std::slice::from_ref(&gone), &meeting, &out, "rec").unwrap();
+        assert_eq!(decode(&outcome.parts).len(), 2 * RATE);
+        assert!(outcome.mic_issue.expect("reported").contains("gone - mic.ogg"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_recording_with_no_mic_parts_mixes_the_meeting_alone_and_reports_nothing() {
+        let (root, input, out) = dirs();
+        let meeting = write_track(&input, TrackKind::Meeting, &tone(1000.0, 0.3, 2 * RATE), EncoderOpts::default());
+        let outcome = super::mix_tracks(&[], &meeting, &out, "rec").unwrap();
+        assert_eq!(decode(&outcome.parts).len(), 2 * RATE);
+        assert_eq!(outcome.mic_issue, None, "no mic track is not a damaged one");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_mic_shorter_than_the_meeting_is_padded_with_silence_and_is_not_an_issue() {
+        let (root, input, out) = dirs();
+        let mic = write_track(&input, TrackKind::Mic, &tone(440.0, 0.3, RATE), EncoderOpts::default());
+        let meeting = write_track(&input, TrackKind::Meeting, &tone(1000.0, 0.3, 3 * RATE), EncoderOpts::default());
+
+        let outcome = super::mix_tracks(&mic, &meeting, &out, "rec").unwrap();
+        let pcm = decode(&outcome.parts);
+        assert_eq!(pcm.len(), 3 * RATE, "the mixed length is the longer track");
+        assert!(amplitude_at(&pcm[..RATE / 2], 440.0) > PRESENT);
+        assert!(amplitude_at(&pcm[2 * RATE..], 440.0) < ABSENT);
+        assert_eq!(outcome.mic_issue, None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_mic_that_is_silent_from_a_failure_to_the_end_mixes_like_any_other() {
+        let (root, input, out) = dirs();
+        let mut samples = tone(440.0, 0.3, RATE);
+        samples.resize(4 * RATE, 0.0);
+        let mic = write_track(&input, TrackKind::Mic, &samples, EncoderOpts::default());
+        let meeting = write_track(&input, TrackKind::Meeting, &tone(1000.0, 0.3, 4 * RATE), EncoderOpts::default());
+
+        let outcome = super::mix_tracks(&mic, &meeting, &out, "rec").unwrap();
+        let pcm = decode(&outcome.parts);
+        assert_eq!(pcm.len(), 4 * RATE);
+        assert!(amplitude_at(&pcm[2 * RATE..], 1000.0) > PRESENT);
+        assert_eq!(outcome.mic_issue, None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_cut_last_mic_part_keeps_the_parts_before_it() {
+        let (root, input, out) = dirs();
+        let opts = EncoderOpts { part_cap_bytes: 4096, ..EncoderOpts::default() };
+        let mic = write_track(&input, TrackKind::Mic, &tone(440.0, 0.3, 3 * RATE), opts);
+        assert!(mic.len() > 2, "the cap must split the track");
+        let meeting = write_track(&input, TrackKind::Meeting, &tone(1000.0, 0.3, 3 * RATE), EncoderOpts::default());
+        let last = mic.last().unwrap();
+        let size = std::fs::metadata(last).unwrap().len() as usize;
+        cut_inside_a_page(last, size * 3 / 5);
+
+        let outcome = super::mix_tracks(&mic, &meeting, &out, "rec").unwrap();
+        let pcm = decode(&outcome.parts);
+        assert_eq!(pcm.len(), 3 * RATE);
+        assert!(amplitude_at(&pcm[..RATE / 2], 440.0) > PRESENT, "the whole parts before the cut play");
+        assert!(outcome.mic_issue.is_some());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn nothing_decodable_is_still_an_error_naming_the_mic_file() {
+        let (root, input, out) = dirs();
+        let empty = input.join("in - mic.ogg");
+        std::fs::write(&empty, b"").unwrap();
+        let err = mix_tracks(std::slice::from_ref(&empty), &[], &out, "rec").unwrap_err();
+        assert!(err.to_string().contains("in - mic.ogg"), "{err}");
+
+        let both_empty = input.join("in - meeting.ogg");
+        std::fs::write(&both_empty, b"").unwrap();
+        assert!(mix_tracks(std::slice::from_ref(&empty), std::slice::from_ref(&both_empty), &out, "rec").is_err());
+        let left: Vec<_> = std::fs::read_dir(&out).unwrap().collect();
+        assert!(left.is_empty(), "a failed mix leaves nothing behind");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_meeting_track_is_still_an_error_even_with_a_good_mic() {
+        let (root, _input, out, mic, meeting) = mic_and_meeting(3);
+        let size = std::fs::metadata(&meeting[0]).unwrap().len() as usize;
+        cut_inside_a_page(&meeting[0], size * 3 / 5);
+        let err = mix_tracks(&mic, &meeting, &out, "rec").unwrap_err();
+        assert!(err.to_string().contains("in - meeting.ogg"), "{err}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_flipped_byte_in_the_mic_is_still_an_error_even_with_a_meeting_track() {
+        let (root, _input, out, mic, meeting) = mic_and_meeting(2);
+        let mut bytes = std::fs::read(&mic[0]).unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xFF;
+        std::fs::write(&mic[0], bytes).unwrap();
+        let err = mix_tracks(&mic, &meeting, &out, "rec").unwrap_err();
         assert!(matches!(&err, MixError::Corrupt { path, .. } if path == &mic[0]), "{err}");
         std::fs::remove_dir_all(&root).unwrap();
     }

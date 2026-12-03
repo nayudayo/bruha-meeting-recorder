@@ -17,12 +17,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-pub use crossbeam_channel::{Receiver, RecvTimeoutError};
-use crossbeam_channel::{Sender, TrySendError, bounded};
+use crossbeam_channel::{TrySendError, bounded};
+pub use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use recorder_core::manifest::MicGap;
 use recorder_core::naming::TrackKind;
 
 pub mod align;
 pub mod mic;
+pub mod recover;
 pub mod silence;
 
 #[cfg(all(feature = "system", target_os = "linux"))]
@@ -60,7 +62,39 @@ pub struct AudioBlock {
     pub captured_at: Instant,
 }
 
-/// What a source reports back besides audio. The recording reads it once the source has stopped.
+/// A stretch where a source had no working device: it was unplugged, switched away from, or its
+/// stream failed. The track carries silence for it. `end` is `None` while the gap lasts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceGap {
+    pub start: Instant,
+    pub end: Option<Instant>,
+    /// The device that was lost, when its name could be read.
+    pub from_device: Option<String>,
+    /// The device the source reopened on, once the gap is closed.
+    pub to_device: Option<String>,
+    pub reason: String,
+}
+
+/// The gaps as `recording.json` records them: offsets in milliseconds from `t0`, a gap still open
+/// closed at `stop`, and no `to_device` for it (the device never came back).
+pub fn manifest_gaps(gaps: &[DeviceGap], t0: Instant, stop: Instant) -> Vec<MicGap> {
+    let ms = |at: Instant| at.saturating_duration_since(t0).as_millis() as u64;
+    gaps.iter()
+        .map(|g| {
+            let start_ms = ms(g.start);
+            MicGap {
+                start_ms,
+                end_ms: ms(g.end.unwrap_or(stop)).max(start_ms),
+                from_device: g.from_device.clone(),
+                to_device: g.to_device.clone(),
+                reason: g.reason.clone(),
+            }
+        })
+        .collect()
+}
+
+/// What a source reports back besides audio. The recording reads it while the source runs (the
+/// gaps, for notices) and once it has stopped.
 #[derive(Debug, Default)]
 pub struct Counters {
     /// Blocks dropped because the consumer fell behind (the aligner fills the span with silence).
@@ -69,9 +103,35 @@ pub struct Counters {
     pub reopens: AtomicU64,
     failed: AtomicBool,
     notes: Mutex<Vec<String>>,
+    gaps: Mutex<Vec<DeviceGap>>,
 }
 
 impl Counters {
+    /// The device is gone as of `at`. A second call while a gap is open changes nothing: one gap,
+    /// however many times the source retries.
+    pub fn open_gap(&self, at: Instant, from_device: Option<String>, reason: impl Into<String>) {
+        let mut gaps = self.gaps.lock().expect("capture gaps lock poisoned");
+        if gaps.last().is_some_and(|g| g.end.is_none()) {
+            return;
+        }
+        gaps.push(DeviceGap { start: at, end: None, from_device, to_device: None, reason: reason.into() });
+    }
+
+    /// Audio flows again as of `at`, from `to_device`. Does nothing when no gap is open.
+    pub fn close_gap(&self, at: Instant, to_device: Option<String>) {
+        let mut gaps = self.gaps.lock().expect("capture gaps lock poisoned");
+        if let Some(gap) = gaps.last_mut().filter(|g| g.end.is_none()) {
+            gap.end = Some(at.max(gap.start));
+            gap.to_device = to_device;
+        }
+    }
+
+    /// Every gap so far, oldest first. The last one may still be open.
+    pub fn gaps(&self) -> Vec<DeviceGap> {
+        self.gaps.lock().expect("capture gaps lock poisoned").clone()
+    }
+
+
     /// A human-readable event for the manifest warnings.
     pub fn note(&self, message: impl Into<String>) {
         self.notes
@@ -197,6 +257,60 @@ mod tests {
         sink.send(block(2.0));
         assert_eq!(rx.try_iter().count(), 2);
         assert_eq!(sink.counters().overruns.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_gap_opens_once_however_often_it_is_reported_and_closes_with_the_new_device() {
+        let counters = Counters::default();
+        let t0 = Instant::now();
+        counters.open_gap(t0, Some("USB mic".into()), "stream failed");
+        counters.open_gap(t0 + std::time::Duration::from_secs(1), Some("other".into()), "again");
+        let open = counters.gaps();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].from_device.as_deref(), Some("USB mic"));
+        assert_eq!(open[0].reason, "stream failed");
+        assert_eq!(open[0].end, None);
+
+        let back = t0 + std::time::Duration::from_secs(3);
+        counters.close_gap(back, Some("Built-in mic".into()));
+        counters.close_gap(back + std::time::Duration::from_secs(9), Some("ignored".into()));
+        let closed = counters.gaps();
+        assert_eq!(closed[0].end, Some(back));
+        assert_eq!(closed[0].to_device.as_deref(), Some("Built-in mic"));
+
+        counters.open_gap(back + std::time::Duration::from_secs(10), None, "second");
+        assert_eq!(counters.gaps().len(), 2, "a closed gap makes room for the next");
+    }
+
+    #[test]
+    fn manifest_gaps_are_offsets_from_the_start_and_an_open_gap_ends_at_the_stop() {
+        use std::time::Duration;
+        let t0 = Instant::now();
+        let s = |secs: u64| t0 + Duration::from_secs(secs);
+        let gaps = vec![
+            DeviceGap {
+                start: s(10),
+                end: Some(s(14)),
+                from_device: Some("USB mic".into()),
+                to_device: Some("Built-in mic".into()),
+                reason: "unplugged".into(),
+            },
+            DeviceGap { start: s(50), end: None, from_device: Some("Built-in mic".into()), to_device: None, reason: "failed".into() },
+        ];
+        let out = manifest_gaps(&gaps, t0, s(60));
+        assert_eq!(out.len(), 2);
+        assert_eq!((out[0].start_ms, out[0].end_ms), (10_000, 14_000));
+        assert_eq!(out[0].to_device.as_deref(), Some("Built-in mic"));
+        assert_eq!((out[1].start_ms, out[1].end_ms), (50_000, 60_000), "closed at the stop time");
+        assert_eq!(out[1].to_device, None);
+        assert_eq!(out[1].reason, "failed");
+    }
+
+    #[test]
+    fn closing_with_no_open_gap_does_nothing() {
+        let counters = Counters::default();
+        counters.close_gap(Instant::now(), Some("x".into()));
+        assert!(counters.gaps().is_empty());
     }
 
     #[test]

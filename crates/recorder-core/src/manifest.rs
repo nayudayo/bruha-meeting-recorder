@@ -56,6 +56,21 @@ pub struct MixedEntry {
     pub bytes: u64,
 }
 
+/// A stretch where the microphone was not recording: unplugged, switched away from, or its stream
+/// failed. The mic track is silence for it, the meeting track and the clock carry on, and the
+/// recording stays `Complete`. Offsets are milliseconds from the recording start, like a pause.
+/// A gap still open at Stop ends at the stop time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MicGap {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    /// The device that was lost, when its name could be read.
+    pub from_device: Option<String>,
+    /// The device the mic came back on. `None` when it never came back before Stop.
+    pub to_device: Option<String>,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordingManifest {
     pub schema_version: u32,
@@ -72,6 +87,10 @@ pub struct RecordingManifest {
     /// from the JSON while empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mixed: Vec<MixedEntry>,
+    /// Every stretch the mic was down, oldest first. Absent from older manifests and from the JSON
+    /// while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mic_gaps: Vec<MicGap>,
     pub speaker_source: SpeakerSource,
     pub warnings: Vec<String>,
     pub status: ManifestStatus,
@@ -117,6 +136,7 @@ mod tests {
                 duration_ms: 5000,
             }],
             mixed: vec![],
+            mic_gaps: vec![],
             speaker_source: SpeakerSource::None,
             warnings: vec![],
             status: ManifestStatus::Recording,
@@ -160,6 +180,32 @@ mod tests {
         m.mixed = vec![MixedEntry { part: 1, filename: "x - recording.ogg".into(), bytes: 9 }];
         let json = serde_json::to_string(&m).unwrap();
         assert!(json.contains(r#""mixed":[{"part":1,"filename":"x - recording.ogg","bytes":9}]"#), "{json}");
+        let back: RecordingManifest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, m);
+    }
+
+    #[test]
+    fn mic_gaps_are_written_only_when_present_and_old_manifests_still_read() {
+        let mut m = sample();
+        let plain = serde_json::to_string(&m).unwrap();
+        assert!(!plain.contains("mic_gaps"), "{plain}");
+        let old: RecordingManifest = serde_json::from_str(&plain).unwrap();
+        assert!(old.mic_gaps.is_empty());
+
+        m.mic_gaps = vec![MicGap {
+            start_ms: 61_000,
+            end_ms: 75_500,
+            from_device: Some("USB mic".into()),
+            to_device: None,
+            reason: "device unplugged".into(),
+        }];
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(
+            json.contains(
+                r#""mic_gaps":[{"start_ms":61000,"end_ms":75500,"from_device":"USB mic","to_device":null,"reason":"device unplugged"}]"#
+            ),
+            "{json}"
+        );
         let back: RecordingManifest = serde_json::from_str(&json).unwrap();
         assert_eq!(back, m);
     }

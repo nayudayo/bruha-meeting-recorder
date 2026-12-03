@@ -266,6 +266,9 @@ fn idle_entries(status: &TrayStatus, os: Os) -> Vec<Entry> {
     ]
 }
 
+/// Shown under the title of a recording while its mic is down. The meeting track keeps going.
+const MIC_LOST_LINE: &str = "⚠ Mic disconnected, still recording";
+
 fn recording_footer(quit_text: &str) -> Vec<Entry> {
     vec![
         Entry::Separator,
@@ -289,6 +292,9 @@ pub fn menu_entries(status: &TrayStatus, os: Os) -> Vec<Entry> {
         StateLabel::Idle => idle_entries(status, os),
         StateLabel::Recording => {
             let mut v = vec![label(format!("● Recording {} — {}", format_elapsed(status.elapsed_ms), status.title))];
+            if status.mic_lost {
+                v.push(label(MIC_LOST_LINE));
+            }
             match status.speaker_names {
                 SpeakerNames::FromCaptions => v.push(label("Speaker names: from captions ✓")),
                 SpeakerNames::TurnOnCaptions => v.push(label("Speaker names: turn on captions in Meet")),
@@ -301,12 +307,15 @@ pub fn menu_entries(status: &TrayStatus, os: Os) -> Vec<Entry> {
             v
         }
         StateLabel::Paused => {
-            let mut v = vec![
-                label(format!("❚❚ Paused {} — {}", format_elapsed(status.elapsed_ms), status.title)),
+            let mut v = vec![label(format!("❚❚ Paused {} — {}", format_elapsed(status.elapsed_ms), status.title))];
+            if status.mic_lost {
+                v.push(label(MIC_LOST_LINE));
+            }
+            v.extend([
                 Entry::Separator,
                 item(MenuAction::Resume, "Resume"),
                 item(MenuAction::StopAndSave, "Stop and save"),
-            ];
+            ]);
             v.extend(recording_footer("Quit (stops and saves)"));
             v
         }
@@ -459,6 +468,7 @@ mod tests {
             alert: None,
             speaker_names: SpeakerNames::NotApplicable,
             auto_start: false,
+            mic_lost: false,
         }
     }
 
@@ -519,6 +529,20 @@ mod tests {
 
         s.speaker_names = SpeakerNames::NotApplicable;
         assert_eq!(texts(&menu_entries(&s, Os::Mac))[1], "---");
+    }
+
+    #[test]
+    fn a_down_mic_gets_one_line_under_the_title_while_it_lasts_and_the_buttons_stay() {
+        for state in [StateLabel::Recording, StateLabel::Paused] {
+            let up = texts(&menu_entries(&status(state), Os::Mac));
+            assert!(!up.iter().any(|t| t.contains("Mic")), "{up:?}");
+
+            let down = texts(&menu_entries(&TrayStatus { mic_lost: true, ..status(state) }, Os::Mac));
+            assert_eq!(down[1], "⚠ Mic disconnected, still recording");
+            assert_eq!(down.iter().filter(|t| t.contains("Mic")).count(), 1);
+            assert_eq!(down.len(), up.len() + 1, "only the one line is added");
+            assert!(down.contains(&"Stop and save".to_string()));
+        }
     }
 
     #[test]
