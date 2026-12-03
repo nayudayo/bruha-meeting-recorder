@@ -247,9 +247,10 @@ impl Transcriber {
     }
 
     fn is_live(&self, dir: &Path) -> bool {
+        let real = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
         self.env
             .recording_folder()
-            .is_some_and(|live| std::fs::canonicalize(&live).unwrap_or(live) == dir)
+            .is_some_and(|live| std::fs::canonicalize(&live).unwrap_or(live) == real)
     }
 
     /// Stops `folder`'s transcription: a waiting job is removed, the running one stops at its next

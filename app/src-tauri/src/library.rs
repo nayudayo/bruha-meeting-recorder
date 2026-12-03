@@ -177,7 +177,7 @@ mod tests {
     fn reveal_only_opens_a_recording_folder_inside_the_library() {
         let root = root();
         let (dir, _) = recording(&root);
-        assert_eq!(reveal_path(&root.0, &dir).unwrap(), std::fs::canonicalize(&dir).unwrap());
+        assert_eq!(reveal_path(&root.0, &dir).unwrap(), dir);
         let outside = self::root();
         for bad in [outside.0.clone(), root.0.clone(), dir.join(".."), PathBuf::from("/"), dir.join("nope")] {
             assert!(reveal_path(&root.0, &bad).is_err(), "{bad:?}");

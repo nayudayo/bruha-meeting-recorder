@@ -62,6 +62,8 @@ const MSG_BAD_ANSWER: &str = "bruhaOS answered in a form this app does not under
 const MSG_FILE_CHANGED: &str = "A file changed on disk while it was uploading";
 const MSG_DEADLINE: &str = "Gave up after 6 hours of trying — use Retry upload";
 const MSG_NO_END: &str = "The recording was never finished (recording.json has no end time)";
+pub const MSG_TRANSCRIPT_RECORDING_GONE: &str =
+    "The recording was deleted on bruhaOS — its transcript is not uploaded";
 pub const MSG_NOT_ON_SERVER: &str =
     "bruhaOS has no such recording for this key — the transcript stays on this computer";
 pub const MSG_TOO_MANY_TRANSCRIPTS: &str =
@@ -692,6 +694,8 @@ impl UploadQueue {
             audio_set: None,
             job: ItemJob::Transcript { server_recording_id, filename },
         });
+        // A recording already deleted on bruhaOS has nowhere to take it.
+        self.drop_transcripts_of_dropped_recordings();
         id
     }
 
@@ -718,21 +722,58 @@ impl UploadQueue {
         self.items.iter().any(|i| !i.state.is_finished())
     }
 
-    /// The first item due now: queued, or failed with a retry time that has passed.
+    /// The first item due now: queued, or failed with a retry time that has passed. A transcript
+    /// is not due until its recording has uploaded (see [`transcript_may_run`](Self::transcript_may_run)).
     pub fn next_due(&self, now: SystemTime) -> Option<QueueItem> {
         self.items
             .iter()
-            .find(|i| match &i.state {
-                ItemState::Queued => true,
-                ItemState::Failed { next_at: Some(at), .. } => *at <= now,
-                _ => false,
+            .find(|i| {
+                let due = match &i.state {
+                    ItemState::Queued => true,
+                    ItemState::Failed { next_at: Some(at), .. } => *at <= now,
+                    _ => false,
+                };
+                due && (!i.is_transcript() || self.transcript_may_run(&i.manifest_path))
             })
             .cloned()
     }
 
+    /// The item of the recording itself for `manifest_path`, if the queue still holds it.
+    fn recording_item(&self, manifest_path: &Path) -> Option<&QueueItem> {
+        self.items.iter().find(|i| i.manifest_path == manifest_path && !i.is_transcript())
+    }
+
+    /// A transcript goes up only once its recording is ready on the server, because a pending
+    /// transcript part would make the recording's own `complete` answer incomplete. That is when
+    /// the recording's item is done, or is no longer in the queue (a finished one is forgotten
+    /// after 50 more).
+    fn transcript_may_run(&self, manifest_path: &Path) -> bool {
+        self.recording_item(manifest_path).is_none_or(|i| i.state == ItemState::Done)
+    }
+
+    /// A transcript whose recording was dropped (deleted on bruhaOS) has nowhere to go: it is
+    /// dropped too, with the reason.
+    fn drop_transcripts_of_dropped_recordings(&mut self) {
+        let gone: Vec<PathBuf> = self
+            .items
+            .iter()
+            .filter(|i| !i.is_transcript() && matches!(i.state, ItemState::Dropped { .. }))
+            .map(|i| i.manifest_path.clone())
+            .collect();
+        for item in &mut self.items {
+            if item.is_transcript() && !item.state.is_finished() && gone.contains(&item.manifest_path) {
+                item.state = ItemState::Dropped { reason: MSG_TRANSCRIPT_RECORDING_GONE.into() };
+            }
+        }
+    }
+
     pub fn mark(&mut self, id: Uuid, state: ItemState) {
+        let dropped_recording = matches!(&state, ItemState::Dropped { .. });
         if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
             item.state = state;
+        }
+        if dropped_recording {
+            self.drop_transcripts_of_dropped_recordings();
         }
         let finished = self.items.iter().filter(|i| i.state.is_finished()).count();
         let mut drop_first = finished.saturating_sub(FINISHED_KEPT);

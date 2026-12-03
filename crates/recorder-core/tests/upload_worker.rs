@@ -18,7 +18,7 @@ use recorder_core::encoder::{EncoderOpts, PartRoller};
 use recorder_core::naming::TrackKind;
 use recorder_core::upload::{
     AudioSet, ERR_DAILY_LIMIT, ERR_FILE_MISSING, ERR_KEY_REJECTED, ItemJob, ItemState, MSG_DELETED,
-    MSG_NOT_ON_SERVER, MSG_TOO_MANY_TRANSCRIPTS, MSG_TRANSCRIPT_TOO_LARGE, MissingFile, RunOutcome,
+    MSG_NOT_ON_SERVER, MSG_TOO_MANY_TRANSCRIPTS, MSG_TRANSCRIPT_RECORDING_GONE, MSG_TRANSCRIPT_TOO_LARGE, MissingFile, RunOutcome,
     Timeouts, UploadEvent, UploadProgress, UploadQueue, WorkerSettings, create_body,
     files_on_disk, http_client, read_server_id, run_once, run_once_observed,
 };
@@ -1220,4 +1220,73 @@ fn a_queued_transcript_survives_a_restart() {
     let item = loaded.items().iter().find(|i| i.is_transcript()).unwrap();
     assert_eq!(item.job, ItemJob::Transcript { server_recording_id: server_id, filename: VTT_NAME.to_string() });
     assert_eq!(item.state, ItemState::Queued);
+}
+
+#[test]
+fn a_transcript_waits_behind_a_recording_that_is_in_backoff_and_runs_after_it_is_done() {
+    let mut rig = rig(false);
+    let created = rig.server.created(&THREE, 1);
+    rig.server.on("POST /api/recordings", vec![reply(503, r#"{"error":"storage_unavailable"}"#), created]);
+    rig.ok_tail(&[1, 2, 3]);
+    let recording = rig.queue.items()[0].id;
+    fs::write(rig.rec.dir.join(VTT_NAME), VTT).unwrap();
+    let transcript = rig.queue_transcript(Uuid::new_v4());
+    let now = SystemTime::now();
+
+    let first = rig.run_at(now);
+    assert!(matches!(first, RunOutcome::Failed(id, _) if id == recording), "{first:?}");
+    let ItemState::Failed { next_at: Some(retry_at), .. } = rig.state() else { panic!("no retry time") };
+
+    // The recording is waiting for its retry: the transcript does not jump ahead of it.
+    let before = rig.server.seen().len();
+    assert_eq!(rig.run_at(now - Duration::from_secs(1)), RunOutcome::Idle);
+    assert_eq!(rig.server.seen().len(), before, "no request while the recording has not uploaded");
+    assert_eq!(rig.transcript_state(), ItemState::Queued);
+
+    assert_eq!(rig.run_at(retry_at), RunOutcome::Uploaded(recording));
+    let created = rig.server.created(&[("transcript", 1)], 10);
+    rig.server.on(APPEND, vec![created]);
+    rig.server.on("PUT /put/10", vec![reply(200, "{}")]);
+    rig.server.on(CONFIRM, vec![reply(200, "{}")]);
+    assert_eq!(rig.run_at(retry_at), RunOutcome::Uploaded(transcript));
+    let routes = rig.routes_after(before);
+    let complete = routes.iter().position(|r| r == "POST /api/recordings/:id/complete").unwrap();
+    let append = routes.iter().position(|r| r == APPEND).unwrap();
+    assert!(complete < append, "the recording completes before the transcript is appended: {routes:?}");
+}
+
+#[test]
+fn a_transcript_whose_recording_item_is_gone_from_the_queue_runs() {
+    let (mut rig, server_id) = uploaded_rig();
+    rig.queue = UploadQueue::new(rig.queue_path.clone());
+    let created = rig.server.created(&[("transcript", 1)], 10);
+    rig.server.on(APPEND, vec![created]);
+    rig.server.on("PUT /put/10", vec![reply(200, "{}")]);
+    rig.server.on(CONFIRM, vec![reply(200, "{}")]);
+    let item = rig.queue_transcript(server_id);
+    assert_eq!(rig.run(), RunOutcome::Uploaded(item));
+}
+
+#[test]
+fn a_transcript_is_dropped_with_its_recording_when_bruhaos_deleted_it() {
+    let mut rig = rig(false);
+    rig.server.on("POST /api/recordings", vec![reply(410, r#"{"error":"deleted"}"#)]);
+    fs::write(rig.rec.dir.join(VTT_NAME), VTT).unwrap();
+    let recording = rig.queue.items()[0].id;
+    rig.queue_transcript(Uuid::new_v4());
+    assert_eq!(rig.run(), RunOutcome::Dropped(recording, MSG_DELETED.to_string()));
+    assert_eq!(
+        rig.transcript_state(),
+        ItemState::Dropped { reason: MSG_TRANSCRIPT_RECORDING_GONE.to_string() }
+    );
+
+    // One queued after the recording was dropped is dropped at once, and nothing is sent.
+    rig.queue_transcript(Uuid::new_v4());
+    assert_eq!(
+        rig.transcript_state(),
+        ItemState::Dropped { reason: MSG_TRANSCRIPT_RECORDING_GONE.to_string() }
+    );
+    let before = rig.server.seen().len();
+    assert_eq!(rig.run(), RunOutcome::Idle);
+    assert_eq!(rig.server.seen().len(), before);
 }

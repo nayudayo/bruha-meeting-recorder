@@ -206,18 +206,23 @@ pub fn scan(root: &Path, queue: &UploadQueue) -> Vec<LibraryEntry> {
     entries
 }
 
-/// `folder` as a real path, only when it is a folder directly inside `root`. Anything else (a path
-/// that climbs out with `..`, a nested folder, a link that leads elsewhere, a file) is refused, so
-/// no command that takes a folder from the window can reach outside the recordings folder.
+/// `folder` as a path under `root`, only when it really is a folder directly inside `root`.
+/// Anything else (a path that climbs out with `..`, a nested folder, a link that leads elsewhere,
+/// a file) is refused, so no command that takes a folder from the window can reach outside the
+/// recordings folder.
+///
+/// The check uses real (canonical) paths, but the answer is written under `root` as the caller
+/// gave it: `root.join(<folder name>)`, the same form [`scan`] and the upload queue use. (On
+/// Windows a canonical path starts with `\\?\`, which would never equal the queue's path.)
 pub fn resolve_folder(root: &Path, folder: &Path) -> Result<PathBuf, LibraryError> {
     let root_real = fs::canonicalize(root).map_err(|source| LibraryError::Io { path: root.to_path_buf(), source })?;
     let refused = || LibraryError::NotInLibrary(folder.to_path_buf());
     let real = fs::canonicalize(folder).map_err(|_| refused())?;
-    if real.is_dir() && real.parent() == Some(root_real.as_path()) {
-        Ok(real)
-    } else {
-        Err(refused())
+    if !real.is_dir() || real.parent() != Some(root_real.as_path()) {
+        return Err(refused());
     }
+    let name = real.file_name().ok_or_else(refused)?;
+    Ok(root.join(name))
 }
 
 /// The mixed file of a recording that has none yet, made now, and its parts. A recording that
@@ -235,7 +240,8 @@ pub fn ensure_mixed(
     emit: &mut dyn FnMut(UploadEvent),
 ) -> Result<Vec<PathBuf>, LibraryError> {
     let dir = resolve_folder(root, folder)?;
-    if live.is_some_and(|live| fs::canonicalize(live).unwrap_or_else(|_| live.to_path_buf()) == dir) {
+    let dir_real = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+    if live.is_some_and(|live| fs::canonicalize(live).unwrap_or_else(|_| live.to_path_buf()) == dir_real) {
         return Err(LibraryError::StillRecording);
     }
     let manifest_path = find_manifest(&dir).ok_or_else(|| LibraryError::NoRecording(dir.clone()))?;
@@ -541,13 +547,32 @@ mod tests {
         let file = root.0.join("loose.txt");
         fs::write(&file, b"x").unwrap();
 
-        assert_eq!(resolve_folder(&root.0, &dir).unwrap(), fs::canonicalize(&dir).unwrap());
+        assert_eq!(resolve_folder(&root.0, &dir).unwrap(), root.0.join("mine"));
         let escape = dir.join("..").join("..");
         let refused = [&nested, &outside.0, &root.0, &file, &escape, &root.0.join("missing")];
         for path in refused {
             assert!(matches!(resolve_folder(&root.0, path), Err(LibraryError::NotInLibrary(_))), "{path:?}");
         }
         assert!(matches!(resolve_folder(&root.0, &dir.join("..").join("mine")), Ok(_)), "a dotted path to a real child is fine");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_resolved_folder_keeps_the_root_the_caller_gave_even_when_that_root_is_a_link() {
+        let real_root = Root::new();
+        let (dir, _) = fake(&real_root, "mine", "2026-12-01T14:30:05+08:00", ManifestStatus::Complete);
+        let holder = Root::new();
+        let via_link = holder.0.join("recordings");
+        std::os::unix::fs::symlink(&real_root.0, &via_link).unwrap();
+
+        // The caller's root is the link, and the folder is named through the real path.
+        let resolved = resolve_folder(&via_link, &dir).unwrap();
+        assert_eq!(resolved, via_link.join("mine"));
+        assert!(resolved.starts_with(&via_link) && !resolved.starts_with(&real_root.0));
+        // It is the same path form the scan and the queue use.
+        assert_eq!(scan(&via_link, &empty_queue())[0].folder, resolved);
+        // A folder reached through the link resolves to the same answer.
+        assert_eq!(resolve_folder(&via_link, &via_link.join("mine")).unwrap(), resolved);
     }
 
     #[cfg(unix)]
@@ -566,7 +591,7 @@ mod tests {
         let (dir, base) = real(&root, "older", ManifestStatus::Complete);
         let mut events = Vec::new();
         let parts = ensure_mixed(&root.0, &dir, None, &mut |e| events.push(e)).unwrap();
-        assert_eq!(parts, vec![fs::canonicalize(&dir).unwrap().join(naming::mixed_file(&base, 1))]);
+        assert_eq!(parts, vec![dir.join(naming::mixed_file(&base, 1))]);
         assert!(events.iter().any(|e| matches!(e, UploadEvent::Mixing(_))));
         assert_eq!(scan(&root.0, &empty_queue())[0].mixed.as_ref().map(Vec::len), Some(1));
 
