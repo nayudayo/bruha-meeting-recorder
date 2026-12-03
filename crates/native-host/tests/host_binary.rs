@@ -156,7 +156,7 @@ fn a_message_with_a_line_break_is_refused() {
 /// writes the registry, so a test must not run it for real there.
 #[test]
 #[cfg(unix)]
-fn install_writes_a_manifest_with_exactly_one_origin() {
+fn install_writes_a_manifest_with_the_allowed_origins() {
     let home = std::env::temp_dir().join(format!("bruha-host-home-{}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_bruha-recorder-host"))
@@ -169,11 +169,21 @@ fn install_writes_a_manifest_with_exactly_one_origin() {
     let printed = String::from_utf8(output.stdout).unwrap();
     let manifest: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(printed.trim()).unwrap()).unwrap();
-    assert_eq!(manifest["allowed_origins"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        manifest["allowed_origins"][0],
-        format!("chrome-extension://{}/", native_host::install::EXTENSION_ID)
-    );
+    // One origin (the dev ID) unless this build was made with BRUHA_STORE_EXTENSION_ID set, which
+    // adds the store ID as the second.
+    let mut expected = vec![format!("chrome-extension://{}/", native_host::install::EXTENSION_ID)];
+    if let Some(store) = native_host::install::STORE_EXTENSION_ID.filter(|id| !id.trim().is_empty()) {
+        if store.trim() != native_host::install::EXTENSION_ID {
+            expected.push(format!("chrome-extension://{}/", store.trim()));
+        }
+    }
+    let origins: Vec<String> = manifest["allowed_origins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(origins, expected);
     assert_eq!(manifest["path"], env!("CARGO_BIN_EXE_bruha-recorder-host"));
     std::fs::remove_dir_all(&home).unwrap();
 }

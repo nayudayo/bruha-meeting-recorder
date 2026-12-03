@@ -17,12 +17,22 @@ pub const EXTENSION_PUBLIC_KEY: &str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKC
 /// The extension ID derived from [`EXTENSION_PUBLIC_KEY`].
 pub const EXTENSION_ID: &str = "hhjceofonkobgnihicmianokbnddcgcf";
 
+/// The Chrome Web Store item ID, read when this crate is compiled from `BRUHA_STORE_EXTENSION_ID`
+/// (`scripts/build-host.mjs` checks the value and passes it on). The store assigns its own ID and
+/// drops `key`, so the store build is a second extension ID. `None` (unset) means dev only.
+pub const STORE_EXTENSION_ID: Option<&str> = option_env!("BRUHA_STORE_EXTENSION_ID");
+
 #[derive(Debug, thiserror::Error)]
 pub enum InstallError {
     #[error("host path {0} is not absolute")]
     NotAbsolute(PathBuf),
     #[error("no home or local data directory for this user")]
     NoHome,
+    #[error(
+        "BRUHA_STORE_EXTENSION_ID \"{0}\" is not a Chrome extension ID (32 letters a to p); \
+         rebuild with the item ID from the Chrome Web Store dashboard"
+    )]
+    BadStoreId(String),
     #[error("host path {path} is not safe to register: {reason}")]
     UnsafeHostPath { path: PathBuf, reason: String },
     #[error("i/o error on {path}: {source}")]
@@ -192,14 +202,34 @@ pub fn manifest_dir_for(os: TargetOs, home: &Path, local_data: &Path) -> PathBuf
     }
 }
 
-/// The manifest body. `allowed_origins` holds exactly the one extension; Chrome takes no wildcards.
-pub fn manifest_json(extension_id: &str, host_path: &Path) -> String {
+/// The extension IDs the host answers to: `dev` (the pinned-key build), then the Chrome Web Store ID
+/// when one is set. Unset or blank means dev only. A set value must be 32 letters `a..p`; anything
+/// else is an error, because a typo here would silently lock the store build out.
+pub fn allowed_extension_ids(dev: &str, store: Option<&str>) -> Result<Vec<String>, InstallError> {
+    let mut ids = vec![dev.to_string()];
+    let store = store.map(str::trim).filter(|id| !id.is_empty());
+    if let Some(store) = store {
+        if store.len() != 32 || !store.chars().all(|c| ('a'..='p').contains(&c)) {
+            return Err(InstallError::BadStoreId(store.to_string()));
+        }
+        if store != dev {
+            ids.push(store.to_string());
+        }
+    }
+    Ok(ids)
+}
+
+/// The manifest body. `allowed_origins` holds exactly the given extensions, one origin each;
+/// Chrome takes no wildcards.
+pub fn manifest_json(extension_ids: &[String], host_path: &Path) -> String {
+    let origins: Vec<String> =
+        extension_ids.iter().map(|id| format!("chrome-extension://{id}/")).collect();
     let body = json!({
         "name": HOST_NAME,
         "description": "Bruha Recorder: passes Google Meet call events to the desktop app",
         "path": host_path,
         "type": "stdio",
-        "allowed_origins": [format!("chrome-extension://{extension_id}/")],
+        "allowed_origins": origins,
     });
     let mut text = serde_json::to_string_pretty(&body).expect("a json! value always serializes");
     text.push('\n');
@@ -226,18 +256,19 @@ pub fn ensure_host_manifest(extension_id: &str, host_path: &Path) -> Result<Path
     if let Some(reason) = host_path_problem(host_path, &temp_dirs()) {
         return Err(InstallError::UnsafeHostPath { path: host_path.to_path_buf(), reason });
     }
+    let ids = allowed_extension_ids(extension_id, STORE_EXTENSION_ID)?;
     let target = manifest_file_path()?;
-    write_manifest(&target, extension_id, host_path)?;
+    write_manifest(&target, &ids, host_path)?;
     #[cfg(windows)]
     register_in_registry(&target)?;
     Ok(target)
 }
 
-fn write_manifest(target: &Path, extension_id: &str, host_path: &Path) -> Result<(), InstallError> {
+fn write_manifest(target: &Path, extension_ids: &[String], host_path: &Path) -> Result<(), InstallError> {
     let dir = target.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir).map_err(|e| InstallError::io(dir, e))?;
     let staging = target.with_extension("json.tmp");
-    std::fs::write(&staging, manifest_json(extension_id, host_path))
+    std::fs::write(&staging, manifest_json(extension_ids, host_path))
         .map_err(|e| InstallError::io(&staging, e))?;
     std::fs::rename(&staging, target).map_err(|e| InstallError::io(target, e))
 }
@@ -296,9 +327,15 @@ mod tests {
         assert_eq!(manifest["key"], EXTENSION_PUBLIC_KEY);
     }
 
+    const STORE_ID: &str = "abcdefghijklmnopabcdefghijklmnop";
+
+    fn dev_only() -> Vec<String> {
+        allowed_extension_ids(EXTENSION_ID, None).unwrap()
+    }
+
     #[test]
     fn the_manifest_json_names_one_origin_and_the_host_path() {
-        let text = manifest_json(EXTENSION_ID, Path::new("/opt/bruha/bruha-recorder-host"));
+        let text = manifest_json(&dev_only(), Path::new("/opt/bruha/bruha-recorder-host"));
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["name"], "com.bruha.recorder");
         assert_eq!(value["type"], "stdio");
@@ -307,6 +344,52 @@ mod tests {
             value["allowed_origins"],
             json!([format!("chrome-extension://{EXTENSION_ID}/")])
         );
+    }
+
+    #[test]
+    fn with_a_store_id_both_origins_are_allowed_dev_first() {
+        let ids = allowed_extension_ids(EXTENSION_ID, Some(STORE_ID)).unwrap();
+        let text = manifest_json(&ids, Path::new("/opt/bruha/bruha-recorder-host"));
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            value["allowed_origins"],
+            json!([
+                format!("chrome-extension://{EXTENSION_ID}/"),
+                format!("chrome-extension://{STORE_ID}/")
+            ])
+        );
+    }
+
+    #[test]
+    fn an_unset_or_blank_store_id_leaves_only_the_dev_origin() {
+        assert_eq!(allowed_extension_ids(EXTENSION_ID, None).unwrap(), vec![EXTENSION_ID]);
+        assert_eq!(allowed_extension_ids(EXTENSION_ID, Some("")).unwrap(), vec![EXTENSION_ID]);
+        assert_eq!(allowed_extension_ids(EXTENSION_ID, Some("  ")).unwrap(), vec![EXTENSION_ID]);
+    }
+
+    #[test]
+    fn a_store_id_equal_to_the_dev_id_is_listed_once() {
+        assert_eq!(
+            allowed_extension_ids(EXTENSION_ID, Some(EXTENSION_ID)).unwrap(),
+            vec![EXTENSION_ID]
+        );
+    }
+
+    #[test]
+    fn a_malformed_store_id_is_refused_not_written() {
+        for bad in ["short", "ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOP", "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq", "*"] {
+            let err = allowed_extension_ids(EXTENSION_ID, Some(bad)).unwrap_err();
+            assert!(matches!(err, InstallError::BadStoreId(_)), "{bad}: {err}");
+        }
+        let too_long = format!("{STORE_ID}a");
+        assert!(allowed_extension_ids(EXTENSION_ID, Some(&too_long)).is_err());
+    }
+
+    #[test]
+    fn the_build_time_store_id_is_valid_or_absent() {
+        // `BRUHA_STORE_EXTENSION_ID` is read when this crate is compiled; whatever it was, it must
+        // pass the same check the installer applies.
+        assert!(allowed_extension_ids(EXTENSION_ID, STORE_EXTENSION_ID).is_ok());
     }
 
     #[test]
@@ -430,8 +513,8 @@ mod tests {
     fn writing_replaces_an_older_manifest() {
         let dir = std::env::temp_dir().join(format!("bruha-install-test-{}", std::process::id()));
         let target = dir.join("nested").join("com.bruha.recorder.json");
-        write_manifest(&target, EXTENSION_ID, Path::new("/old/host")).unwrap();
-        write_manifest(&target, EXTENSION_ID, Path::new("/new/host")).unwrap();
+        write_manifest(&target, &dev_only(), Path::new("/old/host")).unwrap();
+        write_manifest(&target, &dev_only(), Path::new("/new/host")).unwrap();
         let value: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
         assert_eq!(value["path"], "/new/host");

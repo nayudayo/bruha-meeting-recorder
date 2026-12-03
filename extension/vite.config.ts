@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { defineConfig, type Plugin } from "vitest/config";
 
@@ -15,6 +15,13 @@ function emitManifest(): Plugin {
         fileName: "manifest.json",
         source: readFileSync(resolve(root, "manifest.json"), "utf8"),
       });
+      for (const file of readdirSync(resolve(root, "icons"))) {
+        this.emitFile({
+          type: "asset",
+          fileName: `icons/${file}`,
+          source: readFileSync(resolve(root, "icons", file)),
+        });
+      }
     },
   };
 }

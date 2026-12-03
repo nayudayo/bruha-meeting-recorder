@@ -4,3 +4,4 @@ tmp/
 dist/
 app/src-tauri/gen/
 app/src-tauri/binaries/
+store/*.zip

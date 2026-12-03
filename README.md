@@ -61,7 +61,7 @@ The installers are unsigned (decision D5 A), so each OS warns you once.
 2. Open `chrome://extensions` and turn on Developer mode.
 3. Click Load unpacked and pick that folder.
 
-The extension ID is fixed: `hhjceofonkobgnihicmianokbnddcgcf`. The manifest carries a public key that pins it, and the host only talks to that ID. If Chrome shows a different ID, something is wrong with the folder you loaded.
+The extension ID is fixed: `hhjceofonkobgnihicmianokbnddcgcf`. The manifest carries a public key that pins it, and the host only talks to that ID. If Chrome shows a different ID, something is wrong with the folder you loaded. (The Chrome Web Store build has no key and gets its own ID. A build made with `BRUHA_STORE_EXTENSION_ID` set lets the host talk to that one too: see Publish to Chrome Web Store.)
 
 The private signing key lives on PC3 at `/Users/nayu/.config/bruha-recorder/extension-key.pem` (mode 0600). It's not in the repo and never will be. You only need it to pack a `.crx`. Loading unpacked doesn't.
 
@@ -259,6 +259,37 @@ ssh -p 2222 nayu@100.68.143.122 'rm /Users/nayu/code/bruha-meeting-recorder/.cla
 This is the command that was run on 2026-12-03 and printed `5 passed`. The Task 18 history doesn't record the exact command it used. To run the test from Docker you'd need host networking and `-e` flags that `scripts/docker-run.sh` doesn't have, so don't use that script for it.
 
 The test reads the keys from that file, so nothing is sourced into your shell. It passes when all five cases pass. The file holds keys: delete it afterwards.
+
+## Publish to Chrome Web Store
+
+Nothing here uploads anything. The package and the listing are ready, and publishing is Nayu's step.
+
+**Build the package.** `node scripts/build-store-extension.mjs` builds `extension/dist`, checks it, and writes `store/bruha-recorder-extension-0.1.0.zip` (the version comes from the manifest; the zip is git-ignored, so build it when you need it). The zip holds `manifest.json`, `background.js`, `content.js` and four icons in `icons/`. The script stops if anything else is in `dist`, if a script points at a source map or holds a private key, or if the manifest's permissions differ from `extension/manifest.json`. The store manifest is the dev manifest without `key`: the store assigns its own extension ID and refuses a pinned key.
+
+**What's in `store/`.**
+- `listing.md`: name, summary, description, single purpose, category and where each image goes.
+- `permissions.md`: one justification each for `nativeMessaging`, `tabs` and the `meet.google.com` access, the remote-code answer, the data-use checkboxes, and the review risks.
+- `privacy-policy.md`: the policy to publish.
+- `assets/`: the 128 icon, three 1280×800 screenshots and the 440×280 promo tile. The screenshots use sample data from the app's dev mock and the extension's call-page fixture.
+
+**Nayu's steps.**
+1. Publish `store/privacy-policy.md` on a public page. The repo is private, so a link into it won't open for the reviewer. Fill the two gaps in it first (the support email, and how long bruhaOS keeps recordings), and the same email in `listing.md`.
+2. Sign in to the Chrome Web Store developer dashboard and register a developer account. It takes a one-time fee, and the developer email can't be changed afterwards.
+3. Click Add new item and upload the zip. Don't submit it yet.
+4. Fill the Store listing tab from `listing.md` and `assets/`. Fill the Privacy tab from `permissions.md`. In Distribution, Unlisted fits staff use.
+5. Read the item ID: the 32 letters in the dashboard address of the item. Send it back to the hub.
+6. Once the hub says the new builds carry the ID, click Submit for review.
+
+**What the hub does with the ID.** The store build has a different extension ID from the dev one, and the host only trusts the IDs it was built with. Until it's rebuilt with the store ID, the installed app can't talk to the store extension. Build with it set:
+
+```
+BRUHA_STORE_EXTENSION_ID=<item id> node scripts/build-host.mjs
+BRUHA_STORE_EXTENSION_ID=<item id> pnpm --filter app tauri build
+```
+
+`build-host.mjs` stops on a value that isn't 32 letters a to p. The variable is read at compile time by `crates/native-host/src/install.rs`, which writes both origins (dev first, then store) into `allowed_origins`. Unset or empty means the dev ID only. The CI `bundle` job doesn't pass it yet, so a CI installer trusts only the dev ID until the workflow sets the variable.
+
+**Review risks.** The extension has no window of its own, and Google's policy asks for a disclosure inside the product. The app's "Before you record" window is the only consent screen. If the reviewer rejects on that, the fix is a one-time page in the extension, which is a new task. The `tabs` permission can draw a question too. Both are written up in `permissions.md`.
 
 ## Release checklist
 
