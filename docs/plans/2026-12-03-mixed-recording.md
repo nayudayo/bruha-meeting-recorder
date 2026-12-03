@@ -47,10 +47,12 @@ plan_type: full
 **Purpose:** Turn the mic and meeting tracks of a finished recording into one mixed Opus/Ogg file.
 **Files:**
 - Create: `crates/recorder-core/src/mix.rs` (+ `pub mod mix` in `lib.rs`)
+- Modify: this plan's header (Opera's commit, not sdd's; the header carries plan_type and Files Touched)
 - Modify: `crates/recorder-core/src/naming.rs` only if a helper for the mixed file name is needed
 - Test: unit tests in `mix.rs`; an integration test under `crates/recorder-core/tests/` if the ffprobe check from `encoder_ffprobe.rs` is reused
 **Interfaces:**
-- Produces: `mix::mix_tracks(mic_parts: &[PathBuf], meeting_parts: &[PathBuf], out_dir: &Path, base: &str) -> Result<Vec<PathBuf>, MixError>` returning the written part paths in order. Either input list may be empty; both empty → `MixError::NoInput`.
+- Produces: `mix::mix_tracks(mic_parts: &[PathBuf], meeting_parts: &[PathBuf], out_dir: &Path, base: &str) -> Result<MixOutcome, MixError>` with `MixOutcome { parts: Vec<PathBuf> /* written part paths in order */, leftover_work_dir: Option<PathBuf> /* work folder that could not be removed after a successful publish; the caller logs it */ }`. Either input list may be empty; both empty → `MixError::NoInput`. `mix::mix_tracks_with_opts(...)` is the same with a test-settable part cap.
+- Produces (completion protocol, amended 2026-12-03 by Opera after review R1-C2): publishing writes a marker `naming::mixed_marker_file(base)` = `<base> - recording.mixed-complete` LAST, listing each part and its byte size. `mix::complete_parts(out_dir, base) -> Option<Vec<PathBuf>>` and `mix::is_complete(out_dir, base) -> bool` report a set as complete only when the marker is valid and every listed part exists at its recorded size. A set without a valid marker is incomplete and is remixed. Each mix clears stale `.mix-*` work folders in `out_dir` before it starts, so callers must never run two mixes into the same folder at once (Task 2 serializes).
 - Consumes: the existing `ogg` + `opus` workspace deps and `encoder.rs` (`EncoderOpts`, the part-splitting writer). Reuse them; add no new dependency unless the existing ones cannot decode.
 **Behaviour:**
 - Decode each track's parts in order (Ogg pages → Opus packets → 48 kHz mono PCM), honouring pre-skip.
@@ -76,7 +78,8 @@ plan_type: full
 **Behaviour:**
 - After Stop (and for a recovered recording), mix before upload, off the engine lock (the tray must stay responsive; see the Task 13 deadlock fix).
 - Success → upload `mixed` + speakers + manifest. Failure → upload `mic` + `meeting` + speakers + manifest, log the error, show one notice ("Couldn't mix the audio; uploaded the two tracks instead." or close to it).
-- If a mixed file already exists from an earlier attempt (retry, restart), reuse it; do not mix twice.
+- If a mixed file already exists from an earlier attempt (retry, restart), reuse it only when `mix::complete_parts` returns `Some`; otherwise remix. Never decide by the presence of `<base> - recording.ogg` alone. The marker file is never uploaded.
+- At most one mix per recording folder at a time (the uploader, a retry and recovery must not mix the same folder concurrently; `mix_tracks` clears other `.mix-*` work folders when it starts). Log `MixOutcome.leftover_work_dir` when it is `Some`.
 - `upload_enabled = false` → no mixing for upload (the mixed file can still be written locally if that is simpler; say which in the return).
 - `Settings::default().server_url = Some("https://os.bruhaos.com")`; a stored `null` reads as that default. Update the settings comment, the tests, the README ("First run") and DESIGN.md where they say the address starts empty.
 **Steps:**
