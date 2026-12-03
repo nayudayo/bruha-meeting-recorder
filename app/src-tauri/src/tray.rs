@@ -38,6 +38,7 @@ pub enum MenuAction {
     Resume,
     StopAndSave,
     ToggleAutoStart,
+    OpenApp,
     OpenRecordings,
     OpenSettings,
     OpenLogs,
@@ -46,13 +47,14 @@ pub enum MenuAction {
 }
 
 impl MenuAction {
-    const ALL: [MenuAction; 11] = [
+    const ALL: [MenuAction; 12] = [
         MenuAction::FinishSetup,
         MenuAction::StartRecording,
         MenuAction::Pause,
         MenuAction::Resume,
         MenuAction::StopAndSave,
         MenuAction::ToggleAutoStart,
+        MenuAction::OpenApp,
         MenuAction::OpenRecordings,
         MenuAction::OpenSettings,
         MenuAction::OpenLogs,
@@ -68,6 +70,7 @@ impl MenuAction {
             MenuAction::Resume => "resume",
             MenuAction::StopAndSave => "stop",
             MenuAction::ToggleAutoStart => "toggle-auto-start",
+            MenuAction::OpenApp => "open-app",
             MenuAction::OpenRecordings => "open-recordings",
             MenuAction::OpenSettings => "open-settings",
             MenuAction::OpenLogs => "open-logs",
@@ -120,10 +123,14 @@ fn item(action: MenuAction, text: &str) -> Entry {
     Entry::Item { action, text: text.to_string(), enabled: true }
 }
 
+/// The item that opens the app window, in every menu except the first-run and saving ones.
+const OPEN_APP_TEXT: &str = "Open Bruha Recorder";
+
 /// The items every idle menu ends with, minus the one a reason line already offers as its action.
 fn footer(skip: Option<MenuAction>) -> Vec<Entry> {
     [
         (MenuAction::StartRecording, "Start recording"),
+        (MenuAction::OpenApp, OPEN_APP_TEXT),
         (MenuAction::OpenRecordings, "Open recordings folder"),
         (MenuAction::OpenSettings, "Settings…"),
         (MenuAction::Quit, "Quit"),
@@ -260,6 +267,7 @@ fn idle_entries(status: &TrayStatus, os: Os) -> Vec<Entry> {
         item(MenuAction::StartRecording, "Start recording"),
         item(MenuAction::ToggleAutoStart, auto),
         Entry::Separator,
+        item(MenuAction::OpenApp, OPEN_APP_TEXT),
         item(MenuAction::OpenRecordings, "Open recordings folder"),
         item(MenuAction::OpenSettings, "Settings…"),
         item(MenuAction::Quit, "Quit"),
@@ -272,6 +280,7 @@ const MIC_LOST_LINE: &str = "⚠ Mic disconnected, still recording";
 fn recording_footer(quit_text: &str) -> Vec<Entry> {
     vec![
         Entry::Separator,
+        item(MenuAction::OpenApp, OPEN_APP_TEXT),
         item(MenuAction::OpenRecordings, "Open recordings folder"),
         item(MenuAction::OpenSettings, "Settings…"),
         item(MenuAction::Quit, quit_text),
@@ -498,7 +507,7 @@ mod tests {
             off,
             vec![
                 "Bruha Recorder — ready", "---", "Start recording", "Meet auto-start: Off", "---",
-                "Open recordings folder", "Settings…", "Quit"
+                "Open Bruha Recorder", "Open recordings folder", "Settings…", "Quit"
             ]
         );
         let on = TrayStatus { auto_start: true, ..status(StateLabel::Idle) };
@@ -565,7 +574,23 @@ mod tests {
             Os::Mac,
         ));
         assert_eq!(v[0], "Uploading 1 of 2 — Weekly sync (14 MB of 29 MB)");
-        assert_eq!(&v[2..], ["Start recording", "Open recordings folder", "Settings…", "Quit"]);
+        assert_eq!(
+            &v[2..],
+            ["Start recording", "Open Bruha Recorder", "Open recordings folder", "Settings…", "Quit"]
+        );
+    }
+
+    #[test]
+    fn the_app_window_is_one_click_from_every_menu_except_setup_and_saving() {
+        let open = |s: &TrayStatus| texts(&menu_entries(s, Os::Mac)).contains(&"Open Bruha Recorder".to_string());
+        for state in [StateLabel::Idle, StateLabel::Recording, StateLabel::Paused] {
+            assert!(open(&status(state)), "{state:?}");
+        }
+        assert!(open(&with_alert(Alert::DesktopDenied)));
+        assert!(open(&with_upload(UploadPhase::WaitingForKey)));
+        assert!(open(&with_alert(Alert::DetectorBroken)));
+        assert!(!open(&status(StateLabel::SetupNeeded)));
+        assert!(!open(&status(StateLabel::Stopping)));
     }
 
     #[test]
@@ -575,7 +600,7 @@ mod tests {
             v,
             vec![
                 "Upload waiting — Weekly sync", "Set the bruhaOS address in Settings", "Settings…", "---",
-                "Start recording", "Open recordings folder", "Quit"
+                "Start recording", "Open Bruha Recorder", "Open recordings folder", "Quit"
             ]
         );
         let v = texts(&menu_entries(&with_upload(UploadPhase::WaitingForKey), Os::Mac));
@@ -668,7 +693,7 @@ mod tests {
             v,
             vec![
                 "⚠ Meet detection not working", "Use Start recording.", "---", "Start recording",
-                "Open recordings folder", "Settings…", "Quit"
+                "Open Bruha Recorder", "Open recordings folder", "Settings…", "Quit"
             ]
         );
     }

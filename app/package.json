@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "vite --port 1420 --strictPort",
     "build": "tsc --noEmit && vite build",
+    "test": "node --test --test-timeout=15000 src/*.test.ts",
     "preview": "vite preview",
     "tauri": "tauri"
   },

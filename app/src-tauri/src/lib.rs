@@ -13,6 +13,7 @@ pub mod settings;
 pub mod transcriber;
 pub mod tray;
 pub mod uploader;
+pub mod window;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Sender, channel};
@@ -264,6 +265,7 @@ fn handle_menu(app: &AppHandle, shared: &SharedState, tray: &TraySlot, action: M
     match action {
         MenuAction::FinishSetup => open_consent(app),
         MenuAction::OpenSettings => open_settings(app),
+        MenuAction::OpenApp => window::open_main(app),
         MenuAction::OpenRecordings => {
             let dir = lock(shared).recordings_dir.clone();
             open_folder(&dir);
@@ -388,6 +390,7 @@ fn ack_consent(
     if let Some(window) = app.get_webview_window(CONSENT_WINDOW) {
         let _ = window.close();
     }
+    window::open_main(&app);
     request_refresh(&app, &shared, &tray);
     Ok(())
 }
@@ -537,7 +540,7 @@ pub fn run() {
                 .try_state::<SharedState>()
                 .is_none_or(|s| lock(&s).engine.settings().consent_acknowledged);
             if consented {
-                open_settings(app);
+                window::open_main(app);
             } else {
                 open_consent(app);
             }
@@ -561,7 +564,15 @@ pub fn run() {
             models::model_set_default,
             transcriber::transcribe,
             transcriber::transcribe_cancel,
-            transcriber::transcribe_state
+            transcriber::transcribe_state,
+            window::record_status,
+            window::record_start,
+            window::record_pause,
+            window::record_resume,
+            window::record_stop,
+            window::window_open_settings,
+            window::transcript_get,
+            window::transcript_open
         ])
         .setup(|app| {
             #[cfg(target_os = "macos")]
@@ -663,7 +674,12 @@ pub fn run() {
             app.manage(models);
             app.manage(transcriber);
             spawn_refresh_loop(handle.clone(), shared.clone(), tray_slot);
-            if !settings.consent_acknowledged {
+            // The window reads recordings through the asset protocol, from the recordings folder only.
+            let recordings_dir = lock(&shared).recordings_dir.clone();
+            window::allow_recordings(&handle, &recordings_dir);
+            if settings.consent_acknowledged {
+                window::open_main(&handle);
+            } else {
                 open_consent(&handle);
             }
             Ok(())

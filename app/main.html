@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Bruha Recorder</title>
+  </head>
+  <body>
+    <a class="skip" href="#stage">Skip to content</a>
+    <div class="app">
+      <nav class="side" aria-label="Main">
+        <div class="brand">
+          <svg width="28" height="28" viewBox="20 44 216 168" aria-hidden="true">
+            <path fill="currentColor" d="M20 128A145.5 145.5 0 0 1 236 128A145.5 145.5 0 0 1 20 128ZM118 52V204H138V52ZM102 44V56H154V44ZM102 200V212H154V200Z" />
+            <path fill="var(--ember)" d="M118 80.344A145.5 145.5 0 0 1 138 80.344L138 175.656A145.5 145.5 0 0 1 118 175.656Z" />
+          </svg>
+          <span>Bruha Recorder</span>
+        </div>
+        <ul class="nav" id="nav"></ul>
+        <div class="side-foot">
+          <button class="rec-pill" id="rec-pill" type="button" hidden></button>
+          <button class="side-btn" id="open-settings" type="button"></button>
+          <p class="err" id="settings-error" role="alert" hidden></p>
+        </div>
+      </nav>
+      <main class="stage" id="stage" tabindex="-1">
+        <p class="err banner" id="problem" role="alert" hidden></p>
+        <div id="view"></div>
+      </main>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

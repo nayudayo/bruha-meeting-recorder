@@ -1,0 +1,910 @@
+/* The main window (main.html): Library, Record, Engines, Transcript. It builds on the tokens, faces
+   and controls in styles.css (bruhaOS look, D9 A): monochrome chrome on a warm ground, no shadows,
+   no gradients, state as a shape or as inverted ink. */
+
+:root {
+  --fs-h1: 2rem;
+  --side: 216px;
+}
+
+/* Dev server only (api.ts sets data-frame): draw the real window on a grey table. */
+html[data-frame="main"] {
+  background: #7d7d80;
+}
+
+html[data-frame="main"] body {
+  width: min(100vw, 1100px);
+  height: 720px;
+  margin: 0 auto;
+  overflow: hidden;
+}
+
+@media (max-width: 1099px) {
+  html[data-frame="main"] body {
+    height: 600px;
+  }
+}
+
+.skip {
+  position: absolute;
+  left: 12px;
+  top: -64px;
+  z-index: 10;
+  padding: 10px 14px;
+  border-radius: var(--r-sm);
+  background: var(--ink);
+  color: var(--ground);
+  font-weight: 500;
+}
+
+.skip:focus {
+  top: 12px;
+}
+
+.offscreen {
+  position: fixed;
+  left: -9999px;
+  top: 0;
+}
+
+.mono {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- frame: a flat sidebar and the page, split by one hairline ---- */
+
+.app {
+  display: grid;
+  grid-template-columns: var(--side) minmax(0, 1fr);
+  height: 100%;
+  background: var(--ground) var(--texture) 0 0 / var(--texture-size);
+}
+
+.side {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-height: 0;
+  padding: 20px 12px 16px;
+  border-right: 1px solid var(--line);
+  background: var(--column);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 2px 10px 22px;
+  font: 600 var(--fs-sm) / 1.2 var(--body);
+  color: var(--ink);
+}
+
+.nav {
+  display: grid;
+  gap: 4px;
+  padding: 0;
+  list-style: none;
+}
+
+.nav button,
+.side-btn {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: var(--tap);
+  padding: 0 12px;
+  border-radius: var(--r-sm);
+  color: var(--ink-2);
+  font: 500 var(--fs-body) / 1 var(--body);
+  text-align: left;
+  transition:
+    background-color var(--t-state) var(--ease),
+    color var(--t-state) var(--ease);
+}
+
+.nav button[aria-current="page"] {
+  background: var(--ink);
+  color: var(--ground);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .nav button:not([aria-current]):hover,
+  .side-btn:hover {
+    background: var(--line);
+    color: var(--ink);
+  }
+}
+
+.side-foot {
+  display: grid;
+  gap: 6px;
+  margin-top: auto;
+}
+
+.rec-pill {
+  display: grid;
+  gap: 2px;
+  padding: 10px 12px;
+  border: 1px solid var(--control-edge);
+  border-radius: var(--r-sm);
+  text-align: left;
+}
+
+.pill-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding-left: 16px;
+}
+
+.stage {
+  container: stage / inline-size;
+  min-width: 0;
+  min-height: 0;
+  padding: 28px 32px 32px;
+  overflow-y: auto;
+  scrollbar-width: none;
+  /* The scrollbar is hidden, so the last 24px fade out: a cut-off row reads as "more below". */
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 24px), transparent);
+}
+
+.stage::-webkit-scrollbar {
+  display: none;
+}
+
+.stage:focus-visible {
+  outline-offset: -2px;
+}
+
+html:has(dialog[open]) .stage {
+  overflow: hidden;
+}
+
+.banner {
+  margin-bottom: 16px;
+}
+
+@container stage (max-width: 520px) {
+  /* Never below the 800 px window, but a narrower stage drops its side space first. */
+  .view {
+    gap: 12px;
+  }
+}
+
+/* ---- a view ---- */
+
+.view {
+  display: grid;
+  gap: 16px;
+  align-content: start;
+  max-width: 960px;
+}
+
+.vhead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px 16px;
+  padding-bottom: 4px;
+}
+
+.vhead.tall {
+  align-items: flex-start;
+}
+
+.vtitle {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.vhead h1 {
+  font: 400 var(--fs-h1) / 1.15 var(--display);
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+}
+
+h1:focus {
+  outline: none;
+}
+
+.head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.notice:empty {
+  display: none;
+}
+
+.err {
+  flex-wrap: wrap;
+}
+
+.link {
+  /* In an error line the flex gap already spaces it from the text. */
+  padding: 0;
+  color: inherit;
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  white-space: nowrap;
+}
+
+/* Back is a plain text button, never a bordered pill. */
+.btn.ghost.back {
+  justify-self: start;
+  margin-left: -10px;
+  padding: 0 14px 0 8px;
+  border-color: transparent;
+}
+
+.empty {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  padding: 56px 16px;
+  list-style: none;
+  text-align: center;
+  color: var(--ink-2);
+}
+
+.empty h2,
+.live-empty h3 {
+  font: 400 1.375rem / 1.25 var(--display);
+  color: var(--ink);
+}
+
+/* ---- Library ---- */
+
+.search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.search-wrap > svg {
+  position: absolute;
+  left: 14px;
+  color: var(--ink-3);
+  pointer-events: none;
+}
+
+.search {
+  width: 260px;
+  min-height: var(--tap);
+  padding-left: 42px;
+}
+
+.rows {
+  display: grid;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--line);
+}
+
+.row {
+  display: grid;
+  /* Fixed side columns, so the status and actions line up from row to row. */
+  grid-template-columns: 44px minmax(0, 1fr) 200px 268px;
+  grid-template-areas:
+    "play main status actions"
+    ". player player player"
+    ". err err err";
+  column-gap: 16px;
+  align-items: center;
+  padding: 14px 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .row:not(.skel):hover {
+    background: color-mix(in srgb, var(--ink) 4%, transparent);
+  }
+}
+
+.row > .play {
+  grid-area: play;
+}
+
+.row-main {
+  display: grid;
+  grid-area: main;
+  gap: 2px;
+  min-width: 0;
+}
+
+.row-title {
+  overflow: hidden;
+  font-weight: 600;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.row-status {
+  display: grid;
+  grid-area: status;
+  gap: 2px;
+  min-width: 0;
+}
+
+.row-actions {
+  display: flex;
+  grid-area: actions;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.row-player {
+  display: flex;
+  grid-area: player;
+  align-items: center;
+  gap: 12px;
+  padding-top: 10px;
+}
+
+.row-err {
+  grid-area: err;
+  padding-top: 8px;
+}
+
+/* The folder button is its icon alone: its name is in aria-label and title. */
+.btn.folder {
+  width: var(--tap);
+  padding: 0;
+}
+
+/* A narrow window keeps three columns: the status moves under the title, the actions stay at the right. */
+@container stage (max-width: 700px) {
+  .row {
+    grid-template-columns: 44px minmax(0, 1fr) auto;
+    grid-template-areas:
+      "play main actions"
+      ". status actions"
+      ". player player"
+      ". err err";
+    row-gap: 2px;
+    align-items: center;
+  }
+
+  .row-actions {
+    max-width: 240px;
+  }
+
+  .search {
+    width: 220px;
+  }
+}
+
+.clamp {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.icon-btn {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border: 1px solid var(--control-edge);
+  border-radius: 50%;
+  color: var(--ink);
+  transition:
+    background-color var(--t-state) var(--ease),
+    color var(--t-state) var(--ease),
+    transform var(--t-state) var(--ease);
+}
+
+.icon-btn:active {
+  transform: scale(0.97);
+}
+
+.icon-btn.on {
+  border-color: var(--ink);
+  background: var(--ink);
+  color: var(--ground);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .icon-btn:not(.on):hover {
+    background: var(--line);
+    border-color: var(--ink);
+  }
+}
+
+.icon-btn[aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.icon-btn[aria-busy="true"] {
+  cursor: progress;
+}
+
+.icon-btn[aria-busy="true"] svg {
+  display: none;
+}
+
+.icon-btn[aria-busy="true"]::after {
+  content: "";
+  width: 16px;
+  height: 16px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: spin 800ms linear infinite;
+}
+
+.job {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pct {
+  min-width: 3ch;
+  font-size: var(--fs-fine);
+  color: var(--ink-2);
+}
+
+.bar {
+  display: block;
+  width: 72px;
+  height: 6px;
+  overflow: hidden;
+  border-radius: var(--r-full);
+  background: var(--line-strong);
+}
+
+.bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: var(--r-full);
+  background: var(--ink);
+}
+
+.seek {
+  flex: 1;
+  min-width: 0;
+  min-height: 32px;
+  accent-color: var(--ink);
+}
+
+/* ---- loading skeletons ---- */
+
+.skel {
+  grid-template-areas: "play main status";
+  grid-template-columns: 44px minmax(0, 1fr) minmax(0, 190px);
+  height: 72px;
+}
+
+.skel-dot,
+.skel-line {
+  display: block;
+  background:
+    linear-gradient(
+      90deg,
+      var(--line) 25%,
+      var(--line-strong) 50%,
+      var(--line) 75%
+    )
+    0 0 / 200% 100%;
+  animation: shimmer 1.4s linear infinite;
+}
+
+.skel-dot {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+}
+
+.skel-line {
+  height: 12px;
+  width: 70%;
+  border-radius: 6px;
+}
+
+.skel-line.short {
+  width: 40%;
+}
+
+.skel-block {
+  display: grid;
+  gap: 14px;
+}
+
+.card.skel {
+  display: grid;
+  gap: 12px;
+  height: 150px;
+  padding: 18px 20px;
+}
+
+@keyframes shimmer {
+  to {
+    background-position: -200% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skel-dot,
+  .skel-line {
+    animation: none;
+  }
+
+  .icon-btn[aria-busy="true"]::after {
+    animation: none;
+    border-right-color: currentColor;
+    opacity: 0.6;
+  }
+}
+
+/* ---- Transcript ---- */
+
+.segs {
+  display: grid;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--line);
+}
+
+.seg-row {
+  display: grid;
+  grid-template-columns: 78px 112px minmax(0, 1fr);
+  gap: 12px;
+  align-items: baseline;
+  padding: 10px 4px;
+  border-bottom: 1px solid var(--line);
+}
+
+.seg-row.turn {
+  padding-top: 14px;
+}
+
+.stamp {
+  font-size: var(--fs-fine);
+  color: var(--ink-3);
+}
+
+.who {
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.who:empty {
+  display: none;
+}
+
+.said {
+  overflow-wrap: anywhere;
+}
+
+.seg-row:has(.who:empty) .said {
+  grid-column: 3;
+}
+
+@container stage (max-width: 700px) {
+  .seg-row {
+    grid-template-columns: 78px minmax(0, 1fr);
+  }
+
+  /* The speaker's name sits above the text, both in the second column. */
+  .who,
+  .said,
+  .seg-row:has(.who:empty) .said {
+    grid-column: 2;
+  }
+}
+
+/* ---- Record ---- */
+
+.rec-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 360px) minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+
+/* A narrow window stacks the controls, the live text, then the switches: the text stays in view. */
+@container stage (max-width: 700px) {
+  .rec-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+
+  .rec-grid > .rec-main {
+    display: contents;
+  }
+
+  .rec-main > .running,
+  .rec-main > #record-form,
+  .rec-main > .saved,
+  .rec-main > #record-alert {
+    order: 1;
+  }
+
+  .livebox {
+    order: 2;
+  }
+
+  .rec-main > .dividers {
+    order: 3;
+  }
+
+  .rec-grid .panel {
+    gap: 12px;
+    padding: 16px;
+  }
+
+  .rec-grid .clock {
+    font-size: 2.5rem;
+  }
+}
+
+.rec-main {
+  display: grid;
+  gap: 16px;
+}
+
+.panel {
+  display: grid;
+  gap: 16px;
+  padding: 20px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--paper);
+}
+
+.clock {
+  font: 500 3.25rem / 1 var(--mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.03em;
+}
+
+.run-title {
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}
+
+.run-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.saved {
+  gap: 12px;
+}
+
+.livebox {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  height: 480px;
+  padding: 16px 20px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--paper);
+}
+
+@container stage (max-width: 700px) {
+  .livebox {
+    height: 250px;
+  }
+}
+
+.live-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.live-head h2 {
+  font: 600 var(--fs-body) / 1.35 var(--body);
+}
+
+.live-notice {
+  padding: 10px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  font-size: var(--fs-fine);
+}
+
+.live-log {
+  display: grid;
+  flex: 1;
+  gap: 10px;
+  align-content: start;
+  min-height: 0;
+  padding: 0 0 22px;
+  overflow-y: auto;
+  scrollbar-width: none;
+  list-style: none;
+  /* The bar is hidden: the last 22px fade, and the padding keeps the final line clear of the fade. */
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 22px), transparent);
+}
+
+.live-log:focus-visible {
+  outline-offset: 2px;
+}
+
+.live-log::-webkit-scrollbar {
+  display: none;
+}
+
+.live-line {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr);
+  gap: 10px;
+}
+
+.live-empty {
+  display: grid;
+  flex: 1;
+  align-content: center;
+  justify-items: center;
+  gap: 8px;
+  color: var(--ink-2);
+  text-align: center;
+}
+
+/* ---- Engines ---- */
+
+.cards {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  padding: 0;
+  list-style: none;
+}
+
+@container stage (min-width: 700px) {
+  .cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.card {
+  display: grid;
+  gap: 10px;
+  align-content: start;
+  padding: 18px 20px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--paper);
+}
+
+.card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.card-title {
+  font: 600 var(--fs-body) / 1.35 var(--body);
+}
+
+.badges {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.badge {
+  padding: 5px 9px;
+  border: 1px solid var(--control-edge);
+  border-radius: var(--r-full);
+  font: 500 0.75rem / 1 var(--body);
+  white-space: nowrap;
+}
+
+.facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 24px;
+  padding: 0;
+}
+
+.facts dt {
+  font-size: var(--fs-fine);
+  color: var(--ink-3);
+}
+
+.facts dd {
+  font: 500 var(--fs-sm) / 1.4 var(--body);
+}
+
+.facts dd.mono {
+  font-family: var(--mono);
+}
+
+.card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  min-height: var(--tap);
+}
+
+.dl {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 12px;
+}
+
+.dl .hint {
+  white-space: nowrap;
+}
+
+.dl .bar {
+  flex: 1;
+  min-width: 120px;
+  height: 8px;
+}
+
+.vad {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  padding: 14px 4px 0;
+  border-top: 1px solid var(--line);
+}
+
+.vad-name {
+  font-weight: 600;
+  font-size: var(--fs-sm);
+}
+
+/* ---- dialog ---- */
+
+dialog.dlg {
+  width: min(460px, calc(100vw - 48px));
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  background: var(--sheet);
+  color: var(--ink);
+}
+
+dialog.dlg::backdrop {
+  background: rgba(14, 15, 18, 0.5);
+}
+
+.dlg-body {
+  display: grid;
+  gap: 14px;
+  padding: 22px;
+}
+
+.dlg-body h2 {
+  font: 400 1.375rem / 1.25 var(--display);
+}
+
+.dlg-text {
+  display: grid;
+  gap: 8px;
+}
+
+.dlg-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+}

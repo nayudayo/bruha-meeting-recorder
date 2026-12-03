@@ -1,7 +1,8 @@
 import { resolve } from "node:path";
 import { defineConfig } from "vite";
 
-// Two pages, no router: the settings window (index.html) and the first-run consent window.
+// Three pages, no router library: the main window (main.html, its views switch on the URL hash),
+// the settings window (index.html) and the first-run consent window.
 export default defineConfig({
   clearScreen: false,
   server: { port: 1420, strictPort: true },
@@ -11,6 +12,7 @@ export default defineConfig({
       input: {
         index: resolve(import.meta.dirname, "index.html"),
         consent: resolve(import.meta.dirname, "consent.html"),
+        main: resolve(import.meta.dirname, "main.html"),
       },
     },
   },

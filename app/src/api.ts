@@ -1,7 +1,10 @@
-// The window's side of the app's four commands. Outside Tauri (the Vite dev server, used for
-// visual review) a small in-memory stand-in answers, with the same error text the app gives.
+// The windows' side of the app's commands. Outside Tauri (the Vite dev server, used for visual
+// review) an in-memory stand-in answers, with the same error text the app gives. The settings and
+// consent windows use the four settings commands at the top; the main window uses the rest, whose
+// stand-in is `mock.ts`.
 
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 export interface Settings {
   server_url: string | null;
@@ -19,9 +22,14 @@ export interface SettingsView extends Settings {
 
 const insideTauri = "__TAURI_INTERNALS__" in window;
 
-// Dev only: in a plain browser the page is drawn at the real window size (420x560) on a grey table.
+// Dev only: in a plain browser the page is drawn at the real window size on a grey table: 420x560
+// for settings and consent, 1100x720 (800x600 on a narrow screen) for the main window.
 if (!insideTauri && import.meta.env.DEV)
-  document.documentElement.dataset.frame = "preview";
+  document.documentElement.dataset.frame = location.pathname.endsWith(
+    "main.html",
+  )
+    ? "main"
+    : "preview";
 
 const LOCAL_HOST = /^(localhost|127\.0\.0\.1|[^/]+\.localhost)(:\d+)?$/i;
 const KEY_SHAPE = /^bos_rec_[A-Za-z0-9_-]{43}$/;
@@ -108,4 +116,224 @@ export function messageOf(error: unknown): string {
   if (typeof error === "string") return error;
   if (error instanceof Error) return error.message;
   return "Something went wrong. Try again.";
+}
+
+// ---- the main window ---------------------------------------------------------------------------
+
+/** Where a recording stands in the upload queue (`recorder_core::library::UploadState`). */
+export type UploadState =
+  | { state: "NotQueued" | "Queued" | "Uploading" | "Done" }
+  | { state: "Failed" | "Dropped"; detail: string };
+
+/** Where the newest transcript stands on its way to bruhaOS (`TranscriptUploadState`). */
+export type TranscriptUploadState =
+  | {
+      state:
+        | "LocalOnly"
+        | "NotQueued"
+        | "WaitingForRecording"
+        | "Queued"
+        | "Uploading"
+        | "Done";
+    }
+  | { state: "Failed" | "Dropped"; detail: string };
+
+export interface LibraryEntry {
+  folder: string;
+  base: string;
+  title: string;
+  started_at: string;
+  duration_ms: number;
+  source: "meet" | "manual";
+  status: "Recording" | "Complete" | "Interrupted";
+  /** The parts of the mixed file, or null when the recording has none yet. */
+  mixed: string[] | null;
+  tracks: string[];
+  speakers: boolean;
+  transcript: "None" | "Saved";
+  live_transcript: boolean;
+  upload: UploadState;
+  transcript_upload: TranscriptUploadState;
+}
+
+/** What happened to a finished transcript's trip to bruhaOS (`transcriber::UploadNote`). */
+export type UploadNote =
+  | { state: "queued" | "upload_off" | "local_only" }
+  | { state: "not_queued"; detail: string };
+
+export type TranscribePhase =
+  | { phase: "queued" | "preparing" | "cancelled" }
+  | { phase: "transcribing"; percent: number }
+  | { phase: "done"; upload: UploadNote }
+  | { phase: "failed"; message: string };
+
+export type TranscribeStatus = { folder: string } & TranscribePhase;
+
+export interface LiveView {
+  default_on: boolean;
+  next_on: boolean;
+  running: boolean;
+}
+
+export interface LiveSegment {
+  start_ms: number;
+  end_ms: number;
+  text: string;
+}
+
+export interface LiveStatus {
+  behind_ms: number;
+  notice: "behind" | "failed" | "needs_model" | null;
+  text: string | null;
+}
+
+export interface RecordView {
+  state: "setup_needed" | "idle" | "recording" | "paused" | "stopping";
+  elapsed_ms: number;
+  title: string;
+  mic_lost: boolean;
+  alert:
+    | "desktop_denied"
+    | "meeting_silent"
+    | "save_incomplete"
+    | "detector_broken"
+    | null;
+}
+
+export interface SegmentView {
+  start_ms: number;
+  end_ms: number;
+  text: string;
+  speaker: string | null;
+}
+
+export interface TranscriptView {
+  model_id: string;
+  language: string;
+  created_at: string;
+  rtf: number;
+  segments: SegmentView[];
+}
+
+export type Usage = "files" | "live";
+
+export interface ModelView {
+  id: string;
+  label: string;
+  kind: "model" | "vad";
+  use_note: string;
+  url: string;
+  sha256: string;
+  size_bytes: number;
+  license: string;
+  license_note: string;
+  tagalog_wer: number | null;
+  wer_source: string;
+  needs: string[];
+  installed: boolean;
+  /** Bytes of an unfinished download kept for resume. */
+  partial_bytes: number;
+  missing_needs: string[];
+  /** Measured on this computer: transcription time divided by audio length. */
+  measured_rtf: number | null;
+  default_for: Usage[];
+  downloading: boolean;
+}
+
+export interface ModelsView {
+  models: ModelView[];
+  default_files: string;
+  default_live: string;
+  models_dir: string;
+  free_bytes: number | null;
+}
+
+export interface ModelProgress {
+  id: string;
+  phase: "downloading" | "verifying" | "installed";
+  done: number;
+  total: number;
+}
+
+export interface ModelFinished {
+  id: string;
+  error: string | null;
+  cancelled: boolean;
+}
+
+/** One command: the app's, inside Tauri; the in-memory stand-in (`mock.ts`) in the dev server. */
+async function call<T>(
+  command: string,
+  args?: Record<string, unknown>,
+): Promise<T> {
+  if (insideTauri) return invoke<T>(command, args);
+  requireTauriOrDev();
+  const { mockInvoke } = await import("./mock");
+  return (await mockInvoke(command, args ?? {})) as T;
+}
+
+export const libraryList = () => call<LibraryEntry[]>("library_list");
+export const libraryReveal = (folder: string) =>
+  call<void>("library_reveal", { folder });
+export const ensureMixed = (folder: string) =>
+  call<string[]>("ensure_mixed", { folder });
+
+export const modelsList = () => call<ModelsView>("models_list");
+export const modelDownload = (id: string) =>
+  call<void>("model_download", { id });
+export const modelCancel = (id: string) => call<void>("model_cancel", { id });
+export const modelDelete = (id: string) => call<void>("model_delete", { id });
+export const modelSetDefault = (usage: Usage, id: string) =>
+  call<void>("model_set_default", { usage, id });
+
+export const transcribe = (folder: string) =>
+  call<void>("transcribe", { folder });
+export const transcribeCancel = (folder: string) =>
+  call<void>("transcribe_cancel", { folder });
+export const transcribeState = () =>
+  call<TranscribeStatus[]>("transcribe_state");
+export const transcriptGet = (folder: string) =>
+  call<TranscriptView>("transcript_get", { folder });
+export const transcriptOpen = (folder: string) =>
+  call<void>("transcript_open", { folder });
+
+export const liveGet = () => call<LiveView>("live_get");
+export const liveSet = (enabled: boolean) =>
+  call<LiveView>("live_set", { enabled });
+export const liveSetDefault = (enabled: boolean) =>
+  call<LiveView>("live_set_default", { enabled });
+
+export const recordStatus = () => call<RecordView>("record_status");
+export const recordStart = (title: string | null) =>
+  call<RecordView>("record_start", { title });
+export const recordPause = () => call<RecordView>("record_pause");
+export const recordResume = () => call<RecordView>("record_resume");
+export const recordStop = () => call<RecordView>("record_stop");
+
+export const openSettingsWindow = () => call<void>("window_open_settings");
+
+/** The address `<audio>` plays a recording from: the asset protocol, limited to the recordings folder. */
+export function audioSrc(path: string): string {
+  return insideTauri ? convertFileSrc(path) : mockAudioSrc(path);
+}
+
+let mockAudioSrc: (path: string) => string = () => "";
+if (!insideTauri) {
+  void import("./mock").then((m) => {
+    mockAudioSrc = m.mockAudioSrc;
+  });
+}
+
+export type Stop = () => void;
+
+/** Listens to one of the app's events (`model-progress`, `model-finished`, `transcribe_status`,
+ * `live_segment`, `live_status`). Returns the call that stops listening. */
+export async function onEvent<T>(
+  name: string,
+  handler: (payload: T) => void,
+): Promise<Stop> {
+  if (insideTauri) return listen<T>(name, (event) => handler(event.payload));
+  requireTauriOrDev();
+  const { mockListen } = await import("./mock");
+  return mockListen(name, handler as (payload: unknown) => void);
 }
