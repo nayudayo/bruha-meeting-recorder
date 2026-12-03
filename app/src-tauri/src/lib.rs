@@ -6,6 +6,7 @@ pub mod engine;
 pub mod ipc;
 pub mod keystore;
 pub mod library;
+pub mod models;
 pub mod recovery;
 pub mod settings;
 pub mod tray;
@@ -485,7 +486,12 @@ pub fn run() {
             ack_consent,
             library::library_list,
             library::library_reveal,
-            library::ensure_mixed
+            library::ensure_mixed,
+            models::models_list,
+            models::model_download,
+            models::model_cancel,
+            models::model_delete,
+            models::model_set_default
         ])
         .setup(|app| {
             #[cfg(target_os = "macos")]
@@ -568,6 +574,11 @@ pub fn run() {
             }
             app.manage(shared.clone());
             app.manage(tray_slot.clone());
+            app.manage(Arc::new(models::Models::new(
+                data_dir.join("models"),
+                data_dir.join("models.json"),
+                log.clone(),
+            )));
             spawn_refresh_loop(handle.clone(), shared.clone(), tray_slot);
             if !settings.consent_acknowledged {
                 open_consent(&handle);

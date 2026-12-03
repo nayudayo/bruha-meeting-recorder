@@ -20,11 +20,17 @@ tauri-build = { version = "2", features = [] }
 capture = { workspace = true, features = ["mic", "system"] }
 chrono.workspace = true
 dirs = "=7.0.0"
+# Free disk space before a model download (std has no portable call for it).
+fs4 = "=1.1.1"
 interprocess = "=2.4.11"
 native-host.workspace = true
 recorder-core.workspace = true
+# The model downloader streams with the async client (a per-read timeout, which the blocking client
+# lacks). Same version and TLS stack recorder-core already uses.
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.11"
 tauri = { version = "=2.13.0", features = ["tray-icon", "image-png"] }
 tauri-plugin-notification = "=2.8.1"
 tauri-plugin-single-instance = "=2.5.5"
