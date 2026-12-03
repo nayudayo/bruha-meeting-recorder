@@ -790,17 +790,24 @@ impl Models {
         Ok(ActiveGuard { models: self, cancel })
     }
 
-    /// Downloads `id` and whatever it needs. One download runs at a time.
+    /// Downloads `id` and whatever it needs. One download runs at a time. A second call for the id
+    /// that is already downloading changes nothing and answers `AlreadyRunning`; a call for another
+    /// id is refused with `Busy`.
     pub async fn install(
         &self,
         id: &str,
         policy: &HostPolicy,
         free: &dyn Fn(&Path) -> io::Result<u64>,
         on: &mut dyn FnMut(Progress),
-    ) -> Result<(), ModelError> {
+    ) -> Result<InstallOutcome, ModelError> {
         let plan = self.plan_for(id)?;
-        let guard = self.begin(id)?;
-        install_sources(policy, &self.dir, &plan, free, &guard.cancel, on).await
+        let guard = match self.begin(id) {
+            Ok(guard) => guard,
+            Err(ModelError::Busy(running)) if running == id => return Ok(InstallOutcome::AlreadyRunning),
+            Err(e) => return Err(e),
+        };
+        install_sources(policy, &self.dir, &plan, free, &guard.cancel, on).await?;
+        Ok(InstallOutcome::Finished)
     }
 
     /// Stops the running download of `id`. The partial file stays, so a later download resumes.
@@ -814,10 +821,18 @@ impl Models {
 
     /// Removes the model file and any partial download. Refused while a download is running.
     pub fn delete(&self, id: &str) -> Result<(), ModelError> {
+        self.delete_with(id, || {})
+    }
+
+    /// `delete`, with a hook that runs after the busy check and before the files go. The slot lock
+    /// is held from the check to the last removal, so `begin` cannot start a download in between.
+    fn delete_with(&self, id: &str, between: impl FnOnce()) -> Result<(), ModelError> {
         let entry = self.entry(id)?;
-        if let Some(running) = self.active().as_ref() {
+        let slot = self.active();
+        if let Some(running) = slot.as_ref() {
             return Err(ModelError::Busy(running.id.clone()));
         }
+        between();
         remove_if_present(&final_path(&self.dir, entry.id)).map_err(disk("The model could not be deleted"))?;
         remove_if_present(&part_path(&self.dir, entry.id)).map_err(disk("The partial download could not be deleted"))?;
         let _guard = self.state_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -965,15 +980,36 @@ pub(crate) async fn model_download(
     })
     .await
     .map_err(|e| format!("The download stopped: {e}"))?;
-    let finished = Finished {
-        id: &id,
-        error: ran.as_ref().err().map(ToString::to_string),
-        cancelled: matches!(ran, Err(ModelError::Cancelled)),
-    };
-    if let Err(e) = app.emit("model-finished", &finished) {
-        eprintln!("model-finished not delivered: {e}");
+    if finished_event_due(&ran) {
+        let finished = Finished {
+            id: &id,
+            error: ran.as_ref().err().map(ToString::to_string),
+            cancelled: matches!(ran, Err(ModelError::Cancelled)),
+        };
+        if let Err(e) = app.emit("model-finished", &finished) {
+            eprintln!("model-finished not delivered: {e}");
+        }
     }
-    ran.map_err(|e| e.to_string())
+    ran.map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// What a call to `install` did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum InstallOutcome {
+    /// The download ran to the end (or everything was already installed).
+    Finished,
+    /// The same id was already downloading; this call changed nothing.
+    AlreadyRunning,
+}
+
+/// `model-finished` ends a download. A start that was refused (busy, unknown id) or merged into the
+/// running download of the same id must not send it, or the window would show the real download as
+/// over. Those calls answer through the command's return value only.
+fn finished_event_due(result: &Result<InstallOutcome, ModelError>) -> bool {
+    !matches!(
+        result,
+        Ok(InstallOutcome::AlreadyRunning) | Err(ModelError::Busy(_) | ModelError::Unknown(_))
+    )
 }
 
 #[tauri::command]
@@ -1513,6 +1549,64 @@ mod tests {
         assert!(!dir.join("models").exists(), "the refused install touched nothing");
         drop(guard);
         assert!(models.begin("small-q8_0").is_ok(), "the slot is free again");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_second_start_for_the_same_id_changes_nothing_and_sends_no_finished_event() {
+        let dir = temp_dir();
+        let models = Models::new(dir.join("models"), dir.join("models.json"), Logger::default());
+        let policy = HostPolicy::hugging_face();
+        let guard = models.begin("large-v3").unwrap();
+
+        let again = block_on(models.install("large-v3", &policy, &plenty, &mut |_| panic!("no progress")));
+        assert_eq!(again.as_ref().ok(), Some(&InstallOutcome::AlreadyRunning), "{again:?}");
+        assert!(!finished_event_due(&again));
+        assert!(!guard.cancel.load(Ordering::Relaxed), "the running download is untouched");
+        assert!(matches!(models.begin("small-q8_0"), Err(ModelError::Busy(ref id)) if id == "large-v3"), "still held");
+
+        let other = block_on(models.install("small-q8_0", &policy, &plenty, &mut |_| {}));
+        assert!(matches!(other, Err(ModelError::Busy(_))), "{other:?}");
+        assert!(!finished_event_due(&other), "a refused start is not a finished download");
+        let unknown = block_on(models.install("nope", &policy, &plenty, &mut |_| {}));
+        assert!(!finished_event_due(&unknown));
+        assert!(!dir.join("models").exists(), "nothing was written");
+        drop(guard);
+
+        assert!(finished_event_due(&Ok(InstallOutcome::Finished)));
+        assert!(finished_event_due(&Err(ModelError::Cancelled)));
+        assert!(finished_event_due(&Err(ModelError::Checksum)));
+        assert!(finished_event_due(&Err(ModelError::NotEnoughSpace { need: 2, free: 1 })));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_download_cannot_start_while_delete_is_removing_files() {
+        let dir = temp_dir();
+        let models = Arc::new(Models::new(dir.join("models"), dir.join("models.json"), Logger::default()));
+        pretend_installed(&models, "small-q8_0");
+        fs::write(part_path(&models.dir, "large-v3"), b"half").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut starter = None;
+
+        models
+            .delete_with("large-v3", || {
+                let other = models.clone();
+                starter = Some(std::thread::spawn(move || {
+                    let started = other.begin("large-v3").map(drop).is_ok();
+                    tx.send(started).unwrap();
+                }));
+                assert!(
+                    rx.recv_timeout(Duration::from_millis(300)).is_err(),
+                    "begin must wait until delete has finished"
+                );
+            })
+            .unwrap();
+
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "begin ran after delete released the lock");
+        starter.unwrap().join().unwrap();
+        assert!(!part_path(&models.dir, "large-v3").exists());
+        assert!(final_path(&models.dir, "small-q8_0").exists(), "another model is untouched");
         fs::remove_dir_all(&dir).unwrap();
     }
 
