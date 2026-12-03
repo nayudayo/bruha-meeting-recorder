@@ -32,6 +32,7 @@ use recorder_core::state::{
 };
 use recorder_core::usage::Usage;
 
+use crate::live::{LiveFactory, LiveNotice, LiveRequest, LiveSession, LiveStartError, LiveTap, LiveView};
 use crate::settings::Settings;
 
 const FALLBACK_TITLE: &str = "Meeting";
@@ -46,6 +47,9 @@ const SINK_BLOCKS: usize = 1000;
 /// Quit and OS logout stop the recording within this long (plan: Shutdown drain).
 pub const SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
 const USAGE_FLUSH_EVERY: Duration = Duration::from_secs(60);
+/// How long Stop waits for the live transcript to finish its last chunk. After that the draft is
+/// saved as it stands and the model finishes in the background.
+const LIVE_FINISH_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
@@ -76,6 +80,8 @@ pub enum Note {
     MicLost,
     /// Once per mic gap, when the mic is back. `at` is the local time of day, `hh:mm`.
     MicBack { device: Option<String>, at: String },
+    /// The live transcript fell behind, stopped, or has no model to run. The recording is untouched.
+    Live(LiveNotice),
 }
 
 impl Note {
@@ -113,6 +119,7 @@ impl Note {
             Note::MicLost => "Mic disconnected. Recording continues.".into(),
             Note::MicBack { device: Some(device), at } => format!("Mic back ({device}) at {at}."),
             Note::MicBack { device: None, at } => format!("Mic back at {at}."),
+            Note::Live(notice) => notice.text().into(),
         }
     }
 }
@@ -290,6 +297,12 @@ struct Active {
     /// source retries.
     mic_lost_told: usize,
     mic_back_told: usize,
+    /// Where each writer copies its aligned audio for the live transcript, when one runs.
+    tap: LiveTap,
+    live: Option<LiveSession>,
+    /// A live session already ran (or tried to) on this recording; a second one would overwrite
+    /// the first one's draft.
+    live_used: bool,
 }
 
 impl Active {
@@ -338,10 +351,11 @@ struct ConsumerArgs {
     counters: Arc<Counters>,
     silence_flag: Arc<AtomicBool>,
     silence_window_ms: u64,
+    tap: LiveTap,
 }
 
 fn spawn_consumer(args: ConsumerArgs) -> JoinHandle<(Vec<FinishedFile>, Option<String>)> {
-    let ConsumerArgs { kind, rx, dir, base, t0, aligner, done, counters, silence_flag, silence_window_ms } = args;
+    let ConsumerArgs { kind, rx, dir, base, t0, aligner, done, counters, silence_flag, silence_window_ms, tap } = args;
     let mut roller = PartRoller::new(&dir, &base, kind, EncoderOpts::default());
     let mut detector = (kind == TrackKind::Meeting)
         .then(|| SilenceDetector::new(DEFAULT_THRESHOLD_DBFS, silence_window_ms));
@@ -359,7 +373,18 @@ fn spawn_consumer(args: ConsumerArgs) -> JoinHandle<(Vec<FinishedFile>, Option<S
                 *failure = Some(format!("{} track could not be written: {e}", track_name(kind)));
             }
         };
-        let push = |block: AudioBlock| aligner.lock().expect("aligner lock poisoned").push(block);
+        // The live transcript gets the same aligned samples the file gets, so a mic gap arrives as
+        // silence and a pause as no samples. The tap never blocks (see `LiveTap::send`): a full
+        // queue or a busy lock drops the copy, so it cannot slow this writer.
+        let push = |block: AudioBlock| {
+            let (samples, end) = {
+                let mut aligner = aligner.lock().expect("aligner lock poisoned");
+                let samples = aligner.push(block);
+                (samples, aligner.written_samples())
+            };
+            tap.send(kind, end - samples.len() as u64, &samples);
+            samples
+        };
         loop {
             match rx.recv_timeout(POLL) {
                 Ok(block) => write(&push(block), &mut failure),
@@ -382,7 +407,12 @@ fn spawn_consumer(args: ConsumerArgs) -> JoinHandle<(Vec<FinishedFile>, Option<S
         }
         if failure.is_none() {
             let stop = t0 + Duration::from_nanos(done.load(Ordering::SeqCst));
-            let tail = aligner.lock().expect("aligner lock poisoned").finish(stop);
+            let (tail, end) = {
+                let mut aligner = aligner.lock().expect("aligner lock poisoned");
+                let tail = aligner.finish(stop);
+                (tail, aligner.written_samples())
+            };
+            tap.send(kind, end - tail.len() as u64, &tail);
             write(&tail, &mut failure);
         }
         match roller.finish() {
@@ -393,6 +423,27 @@ fn spawn_consumer(args: ConsumerArgs) -> JoinHandle<(Vec<FinishedFile>, Option<S
             ),
         }
     })
+}
+
+/// Ends a live session and logs what it left. The manifest is never touched: a live problem is a
+/// log line and a notice, not a mark on the recording.
+fn finish_live(log: &Logger, id: uuid::Uuid, session: LiveSession, grace: Duration) {
+    let outcome = session.finish(grace);
+    log.info(&format!(
+        "recording={id} live transcript ended: {} segment(s){}{}",
+        outcome.segments,
+        if outcome.still_running { ", still finishing in the background" } else { "" },
+        outcome.vtt.as_ref().map(|p| format!(", saved to {}", p.display())).unwrap_or_default(),
+    ));
+    if let Some(failure) = &outcome.failure {
+        log.warn(&format!("recording={id} live transcript failed: {failure}"));
+    }
+    if outcome.dropped_ms > 0 || outcome.tap_dropped > 0 {
+        log.warn(&format!(
+            "recording={id} live transcript lost audio: {} ms dropped while behind, {} copies not handed over",
+            outcome.dropped_ms, outcome.tap_dropped
+        ));
+    }
 }
 
 /// Waits for a thread to finish, giving up at `limit`. A thread that misses the limit is left to
@@ -431,6 +482,10 @@ pub struct Engine {
     last_flush: Instant,
     stop_reason: &'static str,
     silence_window_ms: u64,
+    /// Starts live transcripts. Without one, asking for a live transcript says it is not available.
+    live_factory: Option<Box<dyn LiveFactory>>,
+    /// The Record view's choice for the next recording only; the saved setting applies when unset.
+    live_next: Option<bool>,
     /// Called with the manifest path once a recording is saved; the app queues its upload.
     pub on_stopped: Box<dyn Fn(PathBuf) + Send>,
 }
@@ -462,8 +517,86 @@ impl Engine {
             last_flush: Instant::now(),
             stop_reason: "manual",
             silence_window_ms: DEFAULT_WINDOW_MS,
+            live_factory: None,
+            live_next: None,
             on_stopped: Box::new(|_| {}),
         }
+    }
+
+    pub fn set_live_factory(&mut self, factory: Box<dyn LiveFactory>) {
+        self.live_factory = Some(factory);
+    }
+
+    /// What the Record view shows about the live transcript.
+    pub fn live_view(&self) -> LiveView {
+        LiveView {
+            default_on: self.settings.live_transcript,
+            next_on: self.live_next.unwrap_or(self.settings.live_transcript),
+            running: self.active.as_ref().is_some_and(|a| a.live.is_some()),
+        }
+    }
+
+    /// Turns the live transcript on or off.
+    ///
+    /// With no recording running this is the choice for the next recording only. During a
+    /// recording, on starts a session from now (its text is timed on the recording's clock) and
+    /// off ends it and saves the draft. A recording gets one session: after it ends, on is refused.
+    /// An error is a sentence for the window; the recording is never touched.
+    pub fn set_live(&mut self, enabled: bool) -> Result<(), String> {
+        let Some(active) = self.active.as_ref() else {
+            self.live_next = Some(enabled);
+            return Ok(());
+        };
+        if enabled {
+            if active.live.is_some() {
+                return Ok(());
+            }
+            if active.live_used {
+                return Err("Live transcript already ended for this recording.".into());
+            }
+            let origin = active
+                .tracks
+                .iter()
+                .map(|t| t.aligner.lock().expect("aligner lock poisoned").written_samples())
+                .max()
+                .unwrap_or(0);
+            return self.begin_live(origin).map_err(|e| e.to_string());
+        }
+        self.end_live(LIVE_FINISH_GRACE);
+        Ok(())
+    }
+
+    /// Starts a live session on the recording in progress. Never fails the recording.
+    fn begin_live(&mut self, origin: u64) -> Result<(), LiveStartError> {
+        let Some(active) = self.active.as_mut() else {
+            return Err(LiveStartError::Failed("no recording is running".into()));
+        };
+        active.live_used = true;
+        let Some(factory) = self.live_factory.as_ref() else {
+            return Err(LiveStartError::Failed("live transcript is not available in this build".into()));
+        };
+        let request = LiveRequest {
+            dir: active.manifest_path.parent().map(Path::to_path_buf).unwrap_or_default(),
+            base: active.base.clone(),
+            tracks: active.tracks.iter().map(|t| t.kind).collect(),
+            origin,
+            model_id: String::new(),
+        };
+        let session = factory.start(request, &active.tap)?;
+        self.log.info(&format!("recording={} live transcript started", active.manifest.client_recording_id));
+        active.live = Some(session);
+        Ok(())
+    }
+
+    /// Ends the live session, if one runs, and logs what it left. Never touches the manifest.
+    fn end_live(&mut self, grace: Duration) {
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        let Some(session) = active.live.take() else {
+            return;
+        };
+        finish_live(&self.log, active.manifest.client_recording_id, session, grace);
     }
 
     /// Loads the usage counters from `path` and keeps writing them there.
@@ -854,6 +987,7 @@ impl Engine {
 
         // 2. Only now the audio sources, each into its own queue and aligner.
         let silence = Arc::new(AtomicBool::new(false));
+        let tap = LiveTap::default();
         let mut tracks = Vec::new();
         let mut failures = Vec::new();
         let opened = [
@@ -887,6 +1021,7 @@ impl Engine {
                 counters: counters.clone(),
                 silence_flag: silence.clone(),
                 silence_window_ms: self.silence_window_ms,
+                tap: tap.clone(),
             });
             tracks.push(TrackRun { kind, source, aligner, counters, done, consumer });
         }
@@ -928,7 +1063,21 @@ impl Engine {
             started,
             mic_lost_told: 0,
             mic_back_told: 0,
+            tap,
+            live: None,
+            live_used: false,
         });
+        // Live transcript: the Record view's choice for this recording, else the saved setting.
+        // Whatever goes wrong here is a notice; the recording is already running.
+        if self.live_next.take().unwrap_or(self.settings.live_transcript) {
+            if let Err(e) = self.begin_live(0) {
+                self.log.warn(&format!("live transcript not started: {e}"));
+                self.notifier.notify(Note::Live(match e {
+                    LiveStartError::NeedsModel => LiveNotice::NeedsModel,
+                    LiveStartError::Failed(_) => LiveNotice::Failed,
+                }));
+            }
+        }
         Ok(())
     }
 
@@ -1049,6 +1198,13 @@ impl Engine {
             if run.counters.failed() {
                 warnings.push(format!("{name} track failed during the recording; it is silent from that point"));
             }
+        }
+
+        // Every writer has finished, so the live transcript has all the audio. It saves its draft
+        // here; a model still busy is let go on in the background (see `LiveSession::finish`).
+        if let Some(session) = active.live.take() {
+            let grace = LIVE_FINISH_GRACE.min(limit.saturating_duration_since(Instant::now()));
+            finish_live(&self.log, active.manifest.client_recording_id, session, grace);
         }
 
         let total = |files: &[FinishedFile]| files.iter().map(|f| f.duration_ms).sum::<u64>();
@@ -2170,5 +2326,369 @@ mod tests {
             Note::MixFailed.text(),
             "Couldn't mix the audio. Uploading the two tracks instead."
         );
+    }
+
+    // ---- live transcript (Task 4) ----
+
+    use crate::live::{LiveEvents, LiveSegment, LiveStatus, RecognizerBuilder, RelayEvents};
+    use std::sync::Condvar;
+    use transcribe::stream::{Chunk, Recognizer};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Model {
+        Hears,
+        Errors,
+        Panics,
+        /// Waits for the probe's gate before answering a chunk.
+        Stuck,
+        /// The model file cannot be loaded.
+        WontLoad,
+        /// No live model is downloaded.
+        Missing,
+    }
+
+    /// What a test can see and do on the fake live model.
+    #[derive(Clone)]
+    struct LiveProbe {
+        starts: Arc<AtomicU64>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+        /// `(start_ms, end_ms)` of every chunk the model was given.
+        chunks: Arc<Mutex<Vec<(u64, u64)>>>,
+    }
+
+    impl LiveProbe {
+        fn release(&self) {
+            *self.gate.0.lock().unwrap() = true;
+            self.gate.1.notify_all();
+        }
+    }
+
+    struct SilentEvents;
+
+    impl LiveEvents for SilentEvents {
+        fn segment(&self, _: &LiveSegment) {}
+        fn status(&self, _: &LiveStatus) {}
+        fn warn(&self, _: &str) {}
+    }
+
+    /// A live "model" that says `live words` for every chunk, or fails in one of the ways a real
+    /// one can.
+    struct FakeLive {
+        model: Model,
+        notifier: Arc<Notes>,
+        probe: LiveProbe,
+    }
+
+    struct Hears {
+        model: Model,
+        probe: LiveProbe,
+    }
+
+    impl Recognizer for Hears {
+        fn recognize(&mut self, chunk: &Chunk, _cancel: &AtomicBool) -> Result<Vec<transcribe::Segment>, transcribe::TranscribeError> {
+            self.probe.chunks.lock().unwrap().push((chunk.start_ms, chunk.end_ms()));
+            match self.model {
+                Model::Errors => Err(transcribe::TranscribeError::Whisper("out of memory".into())),
+                Model::Panics => panic!("the live model crashed"),
+                _ => {
+                    let mut open = self.probe.gate.0.lock().unwrap();
+                    while self.model == Model::Stuck && !*open {
+                        open = self.probe.gate.1.wait(open).unwrap();
+                    }
+                    Ok(vec![transcribe::Segment {
+                        start_ms: chunk.start_ms,
+                        end_ms: chunk.end_ms(),
+                        text: "live words".into(),
+                        speaker: None,
+                    }])
+                }
+            }
+        }
+    }
+
+    impl LiveFactory for FakeLive {
+        fn start(&self, mut request: LiveRequest, tap: &LiveTap) -> Result<LiveSession, LiveStartError> {
+            self.probe.starts.fetch_add(1, Ordering::SeqCst);
+            if self.model == Model::Missing {
+                return Err(LiveStartError::NeedsModel);
+            }
+            request.model_id = "fake".into();
+            let events = Arc::new(RelayEvents::new(Arc::new(SilentEvents), self.notifier.clone()));
+            let (model, probe) = (self.model, self.probe.clone());
+            let build: RecognizerBuilder = Box::new(move || {
+                if model == Model::WontLoad {
+                    return Err("ggml file is damaged".to_string());
+                }
+                Ok(Box::new(Hears { model, probe }) as Box<dyn Recognizer>)
+            });
+            LiveSession::start(request, tap, events, build).map_err(LiveStartError::Failed)
+        }
+    }
+
+    fn live_rig(model: Model, live_default: bool) -> (Rig, Arc<AtomicU64>, LiveProbe) {
+        let mut rig = rig_with(Settings { live_transcript: live_default, ..consented() }, |_| {});
+        let probe = LiveProbe {
+            starts: Arc::new(AtomicU64::new(0)),
+            gate: Arc::new((Mutex::new(false), Condvar::new())),
+            chunks: Arc::new(Mutex::new(Vec::new())),
+        };
+        rig.engine.set_live_factory(Box::new(FakeLive { model, notifier: rig.notes.clone(), probe: probe.clone() }));
+        (rig, probe.starts.clone(), probe)
+    }
+
+    fn live_file(dir: &Path) -> PathBuf {
+        let base = dir.file_name().unwrap().to_string_lossy().into_owned();
+        dir.join(naming::live_transcript_file(&base))
+    }
+
+    fn live_notes(rig: &Rig) -> Vec<LiveNotice> {
+        rig.notes
+            .all()
+            .into_iter()
+            .filter_map(|n| match n {
+                Note::Live(notice) => Some(notice),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn the_recording_is_whole(dir: &Path) {
+        let m = read_manifest(dir);
+        assert_eq!(m.status, ManifestStatus::Complete);
+        assert_eq!(m.tracks.len(), 2);
+        let files = names(dir);
+        assert!(files.iter().any(|f| f.ends_with("- mic.ogg")), "{files:?}");
+        assert!(files.iter().any(|f| f.ends_with("- meeting.ogg")), "{files:?}");
+    }
+
+    #[test]
+    fn a_live_transcript_that_is_on_saves_its_draft_beside_the_recording_and_changes_nothing_else() {
+        let (mut rig, starts, _) = live_rig(Model::Hears, true);
+        rig.engine.manual_start();
+        assert!(rig.engine.live_view().running);
+        thread::sleep(Duration::from_millis(1_200));
+        rig.engine.handle(Event::Stop);
+
+        let dir = only_folder(&rig.root);
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        let draft = fs::read_to_string(live_file(&dir)).expect("the live draft is on disk when Stop returns");
+        assert!(draft.starts_with("WEBVTT") && draft.contains("live words"), "{draft}");
+        the_recording_is_whole(&dir);
+        let base = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let mut kinds: Vec<String> = names(&dir).into_iter().map(|n| n.replace(&base, "")).collect();
+        kinds.sort();
+        assert_eq!(
+            kinds,
+            vec![" - live transcript.vtt", " - meeting.ogg", " - mic.ogg", " - recording.json"],
+            "the draft is the only file live adds"
+        );
+        assert_eq!(live_notes(&rig), vec![], "a healthy live transcript says nothing");
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn live_is_off_unless_asked_and_then_nothing_starts() {
+        let (mut rig, starts, _) = live_rig(Model::Hears, false);
+        assert!(!rig.engine.live_view().next_on);
+        rig.engine.manual_start();
+        thread::sleep(Duration::from_millis(500));
+        rig.engine.handle(Event::Stop);
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+        let dir = only_folder(&rig.root);
+        assert!(!live_file(&dir).exists());
+        the_recording_is_whole(&dir);
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn the_record_views_choice_covers_one_recording_and_the_setting_covers_the_next() {
+        let (mut rig, starts, _) = live_rig(Model::Hears, false);
+        rig.engine.set_live(true).unwrap();
+        let view = rig.engine.live_view();
+        assert!(view.next_on && !view.default_on && !view.running);
+        rig.engine.manual_start();
+        thread::sleep(Duration::from_millis(1_000));
+        rig.engine.handle(Event::Stop);
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+
+        assert!(!rig.engine.live_view().next_on, "the choice was for one recording");
+        thread::sleep(Duration::from_millis(1_100)); // the folder name carries the second
+        rig.engine.manual_start();
+        thread::sleep(Duration::from_millis(500));
+        rig.engine.handle(Event::Stop);
+        assert_eq!(starts.load(Ordering::SeqCst), 1, "the second recording followed the setting (off)");
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn a_recording_can_turn_live_on_mid_way_and_its_text_is_timed_from_then() {
+        let (mut rig, starts, _) = live_rig(Model::Hears, false);
+        rig.engine.manual_start();
+        thread::sleep(Duration::from_millis(1_000));
+        rig.engine.set_live(true).unwrap();
+        assert!(rig.engine.live_view().running);
+        thread::sleep(Duration::from_millis(1_200));
+        rig.engine.handle(Event::Stop);
+
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        let dir = only_folder(&rig.root);
+        let draft = fs::read_to_string(live_file(&dir)).unwrap();
+        let first_cue = draft.lines().find(|l| l.contains(" --> ")).expect("a cue");
+        let start = first_cue.split(" --> ").next().unwrap();
+        let seconds: f64 = start.rsplit(':').next().unwrap().parse().unwrap();
+        let minutes: f64 = start.split(':').nth(1).unwrap().parse().unwrap();
+        assert!(minutes * 60.0 + seconds >= 0.8, "the draft starts where live was switched on, not at 0: {first_cue}");
+        the_recording_is_whole(&dir);
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn turning_live_off_mid_way_saves_the_draft_and_it_cannot_be_turned_on_again_for_that_recording() {
+        let (mut rig, starts, _) = live_rig(Model::Hears, true);
+        rig.engine.manual_start();
+        thread::sleep(Duration::from_millis(1_200));
+        rig.engine.set_live(false).unwrap();
+        assert!(!rig.engine.live_view().running);
+        let dir = rig.engine.recording_folder().unwrap();
+        assert!(live_file(&dir).exists(), "the draft is saved when live is switched off");
+
+        let refused = rig.engine.set_live(true).unwrap_err();
+        assert_eq!(refused, "Live transcript already ended for this recording.");
+        assert_eq!(starts.load(Ordering::SeqCst), 1, "a second session would have overwritten the first draft");
+        rig.engine.handle(Event::Stop);
+        the_recording_is_whole(&dir);
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn a_live_model_that_fails_a_chunk_costs_that_chunk_and_leaves_no_mark_on_the_recording() {
+        let (mut rig, _, probe) = live_rig(Model::Errors, true);
+        rig.engine.manual_start();
+        thread::sleep(Duration::from_millis(1_500));
+        assert!(matches!(rig.engine.state(), State::Recording { .. }), "still recording");
+        rig.engine.handle(Event::Stop);
+
+        let dir = only_folder(&rig.root);
+        the_recording_is_whole(&dir);
+        assert_eq!(probe.chunks.lock().unwrap().len(), 1, "the model was asked, and failed, once");
+        assert!(!live_file(&dir).exists(), "no text, no draft");
+        let m = read_manifest(&dir);
+        assert!(m.warnings.is_empty(), "a live problem is not a mark on the recording: {:?}", m.warnings);
+        assert_eq!(live_notes(&rig), vec![], "one failed chunk is not worth a notice");
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn a_live_model_that_cannot_load_gives_one_notice_and_the_recording_carries_on() {
+        let (mut rig, _, _) = live_rig(Model::WontLoad, true);
+        rig.engine.manual_start();
+        thread::sleep(Duration::from_millis(800));
+        assert!(matches!(rig.engine.state(), State::Recording { .. }), "still recording");
+        rig.engine.handle(Event::Stop);
+        let dir = only_folder(&rig.root);
+        the_recording_is_whole(&dir);
+        assert!(!live_file(&dir).exists());
+        assert_eq!(live_notes(&rig), vec![LiveNotice::Failed]);
+        assert_eq!(Note::Live(LiveNotice::Failed).text(), "Live transcript stopped. Recording continues.");
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn a_live_model_that_panics_is_contained_and_the_recording_is_whole() {
+        let (mut rig, _, _) = live_rig(Model::Panics, true);
+        rig.engine.manual_start();
+        thread::sleep(Duration::from_millis(1_200));
+        rig.engine.handle(Event::Stop);
+        let dir = only_folder(&rig.root);
+        the_recording_is_whole(&dir);
+        assert_eq!(rig.engine.state(), &State::Idle);
+        assert_eq!(live_notes(&rig), vec![LiveNotice::Failed], "told once: Live transcript stopped. Recording continues.");
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn with_no_live_model_installed_the_user_is_told_once_and_the_recording_starts_normally() {
+        let (mut rig, starts, _) = live_rig(Model::Missing, true);
+        rig.engine.manual_start();
+        assert!(matches!(rig.engine.state(), State::Recording { .. }));
+        assert!(!rig.engine.live_view().running);
+        thread::sleep(Duration::from_millis(500));
+        rig.engine.handle(Event::Stop);
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(live_notes(&rig), vec![LiveNotice::NeedsModel]);
+        assert_eq!(
+            Note::Live(LiveNotice::NeedsModel).text(),
+            "Live transcript needs a model. Download one in Engines first."
+        );
+        let dir = only_folder(&rig.root);
+        the_recording_is_whole(&dir);
+        assert!(!live_file(&dir).exists());
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn turning_live_on_mid_recording_with_no_model_is_an_error_for_the_window_and_changes_nothing() {
+        let (mut rig, _, _) = live_rig(Model::Missing, false);
+        rig.engine.manual_start();
+        let error = rig.engine.set_live(true).unwrap_err();
+        assert_eq!(error, "Live transcript needs a model. Download one in Engines first.");
+        assert!(matches!(rig.engine.state(), State::Recording { .. }));
+        rig.engine.handle(Event::Stop);
+        the_recording_is_whole(&only_folder(&rig.root));
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn a_build_with_no_live_factory_says_live_is_unavailable_and_records_normally() {
+        let mut rig = rig_with(Settings { live_transcript: true, ..consented() }, |_| {});
+        rig.engine.manual_start();
+        thread::sleep(Duration::from_millis(400));
+        rig.engine.handle(Event::Stop);
+        assert_eq!(live_notes(&rig), vec![LiveNotice::Failed]);
+        the_recording_is_whole(&only_folder(&rig.root));
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn a_live_model_that_never_answers_cannot_hold_stop_past_its_grace() {
+        let (mut rig, _, probe) = live_rig(Model::Stuck, true);
+        rig.engine.manual_start();
+        thread::sleep(Duration::from_millis(1_200));
+        let stopping = Instant::now();
+        rig.engine.handle(Event::Stop);
+        let took = stopping.elapsed();
+        assert!(took < Duration::from_secs(8), "Stop took {took:?}");
+        let dir = only_folder(&rig.root);
+        the_recording_is_whole(&dir);
+        // Let the model go: it finishes in the background and the draft appears.
+        probe.release();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !live_file(&dir).exists() {
+            assert!(Instant::now() < deadline, "the background finish never wrote the draft");
+            thread::sleep(Duration::from_millis(20));
+        }
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn live_hears_the_recording_on_the_files_clock_so_a_pause_is_cut_out_of_it_too() {
+        let (mut rig, _, probe) = live_rig(Model::Hears, true);
+        rig.engine.manual_start();
+        thread::sleep(Duration::from_millis(1_000));
+        rig.engine.handle(Event::Pause);
+        thread::sleep(Duration::from_millis(1_500));
+        rig.engine.handle(Event::Resume);
+        thread::sleep(Duration::from_millis(1_000));
+        rig.engine.handle(Event::Stop);
+
+        let dir = only_folder(&rig.root);
+        let recorded = read_manifest(&dir).duration_ms;
+        let heard: u64 = probe.chunks.lock().unwrap().iter().map(|(start, end)| end - start).sum();
+        assert!((1_500..=3_000).contains(&recorded), "the 1.5 s pause is not in the recording: {recorded} ms");
+        assert!(
+            heard.abs_diff(recorded) <= 300,
+            "live heard {heard} ms of a {recorded} ms recording: it must follow the file's clock, pauses cut out"
+        );
+        cleanup(&rig);
     }
 }

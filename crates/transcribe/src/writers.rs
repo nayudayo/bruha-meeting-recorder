@@ -196,6 +196,25 @@ fn write_outputs_with(
     Ok(Outputs { txt: path("txt"), vtt: path("vtt"), json: path("json") })
 }
 
+/// Writes the live draft, `<base> - live transcript.vtt`, as WebVTT built the same way as the
+/// finished transcript's. The file is staged under a temporary name and renamed over the old one,
+/// so a reader sees the previous draft or this one, never half of it.
+pub fn write_live_vtt(dir: &Path, base: &str, transcript: &Transcript) -> Result<PathBuf, TranscribeError> {
+    let target = dir.join(naming::live_transcript_file(base));
+    let mut name = target.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.tmp", run_id()));
+    let temp = target.with_file_name(name);
+    fs::write(&temp, render_vtt(transcript)).map_err(|source| {
+        let _ = fs::remove_file(&temp);
+        TranscribeError::Io { path: temp.clone(), source }
+    })?;
+    fs::rename(&temp, &target).map_err(|source| {
+        let _ = fs::remove_file(&temp);
+        TranscribeError::Io { path: target.clone(), source }
+    })?;
+    Ok(target)
+}
+
 /// One output file's journey: written to `temp`, the old file (if any) moved to `backup`, then
 /// `temp` renamed to `target`.
 struct Staged {
@@ -432,6 +451,24 @@ mod tests {
         write_outputs(&dir, "A", &again).unwrap();
         assert_eq!(fs::read_to_string(dir.join("A - transcript.txt")).unwrap(), "[00:00:00] bago\n");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_live_draft_is_a_vtt_with_its_own_name_and_a_rewrite_replaces_it_without_leftovers() {
+        let dir = temp_dir();
+        let path = write_live_vtt(&dir, "A", &sample()).unwrap();
+        assert_eq!(path, dir.join("A - live transcript.vtt"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), render_vtt(&sample()));
+        write_live_vtt(&dir, "A", &newer()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), render_vtt(&newer()));
+        assert_eq!(names_in(&dir), vec!["A - live transcript.vtt".to_string()]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_live_draft_into_a_missing_folder_is_an_io_error() {
+        let dir = std::env::temp_dir().join(format!("tr-gone-{}", uuid::Uuid::new_v4()));
+        assert!(matches!(write_live_vtt(&dir, "A", &sample()), Err(TranscribeError::Io { .. })));
     }
 
     #[test]

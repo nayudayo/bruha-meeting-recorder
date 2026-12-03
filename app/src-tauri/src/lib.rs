@@ -6,6 +6,7 @@ pub mod engine;
 pub mod ipc;
 pub mod keystore;
 pub mod library;
+pub mod live;
 pub mod models;
 pub mod recovery;
 pub mod settings;
@@ -27,6 +28,7 @@ use tauri_plugin_notification::NotificationExt;
 use crate::engine::{DeviceSources, Engine, Logger, Note, Notifier, UploadProgress};
 use crate::ipc::{Bridge, ConnEvent, Reply};
 use crate::keystore::Keystore;
+use crate::live::{LiveView, ModelsLiveFactory, WindowEvents};
 use crate::settings::{Settings, resolve_server_url};
 use crate::tray::{MenuAction, Os, TrayController};
 use crate::uploader::{MixNotices, Snapshot, UploadEnv, Uploader, Wake};
@@ -123,6 +125,7 @@ struct SettingsView {
     meet_auto_start: bool,
     upload_enabled: bool,
     consent_acknowledged: bool,
+    live_transcript: bool,
     has_key: bool,
     /// Set when the stored key could not be read. Only the key row shows it; every other setting
     /// still loads.
@@ -141,6 +144,7 @@ fn settings_view(settings: &Settings, keystore: &Keystore, extension_connected: 
         meet_auto_start: settings.meet_auto_start,
         upload_enabled: settings.upload_enabled,
         consent_acknowledged: settings.consent_acknowledged,
+        live_transcript: settings.live_transcript,
         has_key,
         key_error,
         extension_connected,
@@ -280,7 +284,7 @@ fn get_settings(shared: State<'_, SharedState>) -> Result<SettingsView, String> 
 }
 
 /// Saves the address and the two switches. The consent flag is never taken from the window: only
-/// `ack_consent` sets it.
+/// `ack_consent` sets it, and the live transcript default only `live_set_default`.
 #[tauri::command]
 fn save_settings(
     app: AppHandle,
@@ -293,13 +297,38 @@ fn save_settings(
     {
         let mut guard = lock(&shared);
         let consent = guard.engine.settings().consent_acknowledged;
+        let live = guard.engine.settings().live_transcript;
         persist(
             &mut guard,
-            Settings { server_url, consent_acknowledged: consent, ..settings },
+            Settings { server_url, consent_acknowledged: consent, live_transcript: live, ..settings },
         )?;
     }
     request_refresh(&app, &shared, &tray);
     Ok(())
+}
+
+/// What the Record view shows about the live transcript.
+#[tauri::command]
+fn live_get(shared: State<'_, SharedState>) -> LiveView {
+    lock(&shared).engine.live_view()
+}
+
+/// The Record view's switch. Before a recording it sets the choice for the next one only; during
+/// one it starts or ends the live transcript now. An error is a sentence to show next to the switch.
+#[tauri::command]
+fn live_set(shared: State<'_, SharedState>, enabled: bool) -> Result<LiveView, String> {
+    let mut guard = lock(&shared);
+    guard.engine.set_live(enabled)?;
+    Ok(guard.engine.live_view())
+}
+
+/// Whether every new recording starts with a live transcript.
+#[tauri::command]
+fn live_set_default(shared: State<'_, SharedState>, enabled: bool) -> Result<LiveView, String> {
+    let mut guard = lock(&shared);
+    let next = Settings { live_transcript: enabled, ..guard.engine.settings().clone() };
+    persist(&mut guard, next)?;
+    Ok(guard.engine.live_view())
 }
 
 #[tauri::command]
@@ -484,6 +513,9 @@ pub fn run() {
             save_settings,
             set_key,
             ack_consent,
+            live_get,
+            live_set,
+            live_set_default,
             library::library_list,
             library::library_reveal,
             library::ensure_mixed,
@@ -521,6 +553,16 @@ pub fn run() {
                 log.clone(),
             )
             .with_usage_file(data_dir.join("usage.json"));
+            let models = Arc::new(models::Models::new(
+                data_dir.join("models"),
+                data_dir.join("models.json"),
+                log.clone(),
+            ));
+            engine.set_live_factory(Box::new(ModelsLiveFactory::new(
+                models.clone(),
+                Arc::new(WindowEvents::new(handle.clone(), log.clone())),
+                Arc::new(TauriNotifier(handle.clone())),
+            )));
             let (mix_tx, mix_rx) = channel::<PathBuf>();
             engine.on_stopped = saved_hook(mix_tx, wake_tx.clone());
             let queue_path = data_dir.join("upload-queue.json");
@@ -574,11 +616,7 @@ pub fn run() {
             }
             app.manage(shared.clone());
             app.manage(tray_slot.clone());
-            app.manage(Arc::new(models::Models::new(
-                data_dir.join("models"),
-                data_dir.join("models.json"),
-                log.clone(),
-            )));
+            app.manage(models);
             spawn_refresh_loop(handle.clone(), shared.clone(), tray_slot);
             if !settings.consent_acknowledged {
                 open_consent(&handle);
@@ -616,6 +654,7 @@ mod tests {
             meet_auto_start: true,
             upload_enabled: true,
             consent_acknowledged: true,
+            live_transcript: false,
         }
     }
 

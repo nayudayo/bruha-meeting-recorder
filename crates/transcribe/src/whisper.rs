@@ -1,12 +1,13 @@
 //! The one place that calls whisper.cpp (through `whisper-rs` 0.16, whisper.cpp v1.8.3).
 
 use std::ffi::c_void;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState};
 
 use crate::decode::WHISPER_RATE;
+use crate::stream::{Chunk, Recognizer};
 use crate::{Segment, TranscribeError, TranscribeOpts, vad};
 
 /// whisper.cpp refuses input under 100 ms and does its best work with at least a second, so a
@@ -60,15 +61,42 @@ pub fn run(
         TranscribeError::Whisper(format!("the model path is not valid UTF-8: {}", model.display()))
     })?;
 
+    let mut state = new_state(model_path, model, opts.use_gpu)?;
+
+    let mut params = base_params(SamplingStrategy::Greedy { best_of: 5 }, opts, prompt);
+    vad::enable(&mut params, vad_model)?;
+
+    let progress = ProgressRef::new(progress);
+    params.set_progress_callback_safe(move |percent: i32| {
+        // SAFETY: runs inside `state.full` below, while the caller's closure is still borrowed.
+        unsafe { progress.call((percent.clamp(0, 100) as f32) / 100.0) };
+    });
+    abort_on(&mut params, cancel);
+
+    let padded = padded_to_minimum(samples);
+    let result = state.full(params, padded.as_deref().unwrap_or(samples));
+    if cancel.load(Ordering::Relaxed) {
+        return Err(TranscribeError::Cancelled);
+    }
+    result.map_err(|e| TranscribeError::Whisper(format!("transcribing: {e}")))?;
+    collect_segments(&state, 0)
+}
+
+/// Loads `model` and opens one decoder state. The state keeps the loaded model alive.
+fn new_state(model_path: &str, model: &Path, use_gpu: bool) -> Result<WhisperState, TranscribeError> {
     let mut context_params = WhisperContextParameters::default();
-    context_params.use_gpu(opts.use_gpu);
+    context_params.use_gpu(use_gpu);
     let context = WhisperContext::new_with_params(model_path, context_params)
         .map_err(|e| TranscribeError::Whisper(format!("loading {}: {e}", model.display())))?;
-    let mut state = context
+    context
         .create_state()
-        .map_err(|e| TranscribeError::Whisper(format!("creating the decoder state: {e}")))?;
+        .map_err(|e| TranscribeError::Whisper(format!("creating the decoder state: {e}")))
+}
 
-    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 5 });
+/// The settings a file run and a live run share: language, threads, no printing, no non-speech
+/// tokens, and the optional prompt.
+fn base_params<'a>(strategy: SamplingStrategy, opts: &'a TranscribeOpts, prompt: Option<&str>) -> FullParams<'a, 'a> {
+    let mut params = FullParams::new(strategy);
     params.set_language(Some(&opts.language));
     params.set_translate(false);
     params.set_n_threads(opts.threads);
@@ -80,35 +108,31 @@ pub fn run(
     if let Some(prompt) = prompt.filter(|p| !p.is_empty()) {
         params.set_initial_prompt(prompt);
     }
-    vad::enable(&mut params, vad_model)?;
+    params
+}
 
-    let progress = ProgressRef::new(progress);
-    params.set_progress_callback_safe(move |percent: i32| {
-        // SAFETY: runs inside `state.full` below, while the caller's closure is still borrowed.
-        unsafe { progress.call((percent.clamp(0, 100) as f32) / 100.0) };
-    });
-    // SAFETY: `should_abort` matches the callback type and reads the flag, which outlives `full`.
+/// Makes whisper.cpp stop inside its compute loop once `cancel` is set. `cancel` must outlive the
+/// `full` call that takes `params`.
+fn abort_on(params: &mut FullParams<'_, '_>, cancel: &AtomicBool) {
+    // SAFETY: `should_abort` matches the callback type and only reads the flag, which the caller
+    // keeps alive for the whole `full` call.
     unsafe {
         params.set_abort_callback(Some(should_abort));
         params.set_abort_callback_user_data(cancel as *const AtomicBool as *mut c_void);
     }
+}
 
-    let padded;
-    let audio: &[f32] = if samples.len() < MIN_SAMPLES {
+/// `samples` padded with silence to the minimum whisper.cpp accepts; `None` when it is long enough.
+fn padded_to_minimum(samples: &[f32]) -> Option<Vec<f32>> {
+    (samples.len() < MIN_SAMPLES).then(|| {
         let mut v = samples.to_vec();
         v.resize(MIN_SAMPLES, 0.0);
-        padded = v;
-        &padded
-    } else {
-        samples
-    };
+        v
+    })
+}
 
-    let result = state.full(params, audio);
-    if cancel.load(Ordering::Relaxed) {
-        return Err(TranscribeError::Cancelled);
-    }
-    result.map_err(|e| TranscribeError::Whisper(format!("transcribing: {e}")))?;
-
+/// The segments of the last `full` call, with `offset_ms` added to every time.
+fn collect_segments(state: &WhisperState, offset_ms: u64) -> Result<Vec<Segment>, TranscribeError> {
     let mut segments = Vec::new();
     for index in 0..state.full_n_segments() {
         let Some(segment) = state.get_segment(index) else {
@@ -120,13 +144,59 @@ pub fn run(
         let start = segment.start_timestamp().max(0) * MS_PER_TICK;
         let end = segment.end_timestamp().max(0) * MS_PER_TICK;
         segments.push(Segment {
-            start_ms: start as u64,
-            end_ms: end.max(start) as u64,
+            start_ms: start as u64 + offset_ms,
+            end_ms: end.max(start) as u64 + offset_ms,
             text: text.trim().to_string(),
             speaker: None,
         });
     }
     Ok(segments)
+}
+
+/// A model kept loaded for the live transcript: one context and one decoder state serve every
+/// chunk, so only the first chunk pays for loading the model.
+///
+/// Each chunk is transcribed on its own (no carried-over text), so one bad stretch cannot make the
+/// next ones repeat it. The Silero model still runs inside whisper.cpp for every chunk, which keeps
+/// the quiet stretches inside a chunk out of the model.
+pub struct LiveEngine {
+    state: WhisperState,
+    opts: TranscribeOpts,
+    vad_model: PathBuf,
+}
+
+impl LiveEngine {
+    pub fn load(model: &Path, vad_model: &Path, opts: TranscribeOpts) -> Result<Self, TranscribeError> {
+        if !model.is_file() {
+            return Err(TranscribeError::MissingFile { what: "model", path: model.to_path_buf() });
+        }
+        if !vad_model.is_file() {
+            return Err(TranscribeError::MissingFile { what: "voice-activity model", path: vad_model.to_path_buf() });
+        }
+        let model_path = model.to_str().ok_or_else(|| {
+            TranscribeError::Whisper(format!("the model path is not valid UTF-8: {}", model.display()))
+        })?;
+        let state = new_state(model_path, model, opts.use_gpu)?;
+        Ok(Self { state, opts, vad_model: vad_model.to_path_buf() })
+    }
+}
+
+impl Recognizer for LiveEngine {
+    fn recognize(&mut self, chunk: &Chunk, cancel: &AtomicBool) -> Result<Vec<Segment>, TranscribeError> {
+        let Self { state, opts, vad_model } = self;
+        let mut params = base_params(SamplingStrategy::Greedy { best_of: 1 }, opts, None);
+        params.set_no_context(true);
+        vad::enable(&mut params, vad_model)?;
+        abort_on(&mut params, cancel);
+
+        let padded = padded_to_minimum(&chunk.samples);
+        let result = state.full(params, padded.as_deref().unwrap_or(&chunk.samples));
+        if cancel.load(Ordering::Relaxed) {
+            return Err(TranscribeError::Cancelled);
+        }
+        result.map_err(|e| TranscribeError::Whisper(format!("transcribing: {e}")))?;
+        collect_segments(state, chunk.start_ms)
+    }
 }
 
 #[cfg(test)]

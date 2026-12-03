@@ -20,8 +20,9 @@ pub const SAMPLE_RATE: u32 = 48_000;
 const MAX_FRAME_SAMPLES: usize = 5_760;
 const BLOCK_SAMPLES: usize = 9_600;
 const OPUS_HEAD_MIN_LEN: usize = 19;
-/// -3 dB on the sum leaves room for two sources talking at once.
-const MIX_GAIN: f32 = 0.707;
+/// -3 dB on the sum leaves room for two sources talking at once. The live transcript mixes with
+/// the same gain and limiter, so it hears what the finished mix sounds like.
+pub const MIX_GAIN: f32 = 0.707;
 /// Below the knee the limiter does nothing; above it the signal bends toward the ceiling, which
 /// sits 2 dB under full scale so the codec's own overshoot still decodes below 1.0.
 const LIMIT_KNEE: f32 = 0.5;
@@ -234,7 +235,7 @@ pub fn is_complete(out_dir: &Path, base: &str) -> bool {
 
 /// Soft peak limiter: untouched below the knee, then bent with `tanh` so the output can never
 /// pass the ceiling however loud the sum is.
-fn limit(x: f32) -> f32 {
+pub fn limit(x: f32) -> f32 {
     let magnitude = x.abs();
     if magnitude <= LIMIT_KNEE {
         return x;

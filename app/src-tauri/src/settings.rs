@@ -29,6 +29,9 @@ pub struct Settings {
     pub meet_auto_start: bool,
     pub upload_enabled: bool,
     pub consent_acknowledged: bool,
+    /// Whether a new recording shows a live transcript. Off until the user turns it on; the Record
+    /// view can override it for one recording.
+    pub live_transcript: bool,
 }
 
 impl Default for Settings {
@@ -38,6 +41,7 @@ impl Default for Settings {
             meet_auto_start: false,
             upload_enabled: true,
             consent_acknowledged: false,
+            live_transcript: false,
         }
     }
 }
@@ -164,6 +168,15 @@ mod tests {
         assert!(!s.meet_auto_start);
         assert!(s.upload_enabled);
         assert!(!s.consent_acknowledged);
+        assert!(!s.live_transcript, "live transcript is opt-in");
+    }
+
+    #[test]
+    fn a_settings_file_from_before_live_transcript_reads_it_as_off_and_keeps_the_rest() {
+        let older = read(r#"{"server_url":"https://os.example.com","meet_auto_start":true,"upload_enabled":false,"consent_acknowledged":true}"#);
+        assert!(!older.live_transcript);
+        assert!(older.meet_auto_start && older.consent_acknowledged && !older.upload_enabled);
+        assert!(read(r#"{"live_transcript":true}"#).live_transcript);
     }
 
     fn read(json: &str) -> Settings {

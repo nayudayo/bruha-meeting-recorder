@@ -35,6 +35,8 @@ tauri = { version = "=2.13.0", features = ["tray-icon", "image-png"] }
 tauri-plugin-notification = "=2.8.1"
 tauri-plugin-single-instance = "=2.5.5"
 thiserror.workspace = true
+# The live transcript: chunker, mixer and the loaded whisper.cpp model (Task 4).
+transcribe.workspace = true
 url = "2"
 uuid.workspace = true
 

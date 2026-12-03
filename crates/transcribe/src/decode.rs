@@ -28,8 +28,9 @@ fn resample_error(e: impl std::fmt::Display) -> TranscribeError {
     TranscribeError::Resample(e.to_string())
 }
 
-/// Streaming 48 kHz to 16 kHz resampler with `finish` to flush its tail.
-struct Down16k {
+/// Streaming 48 kHz to 16 kHz resampler with `finish` to flush its tail. The live transcript reads
+/// its output as it goes with `drain_output`; `finish` then returns only what is left.
+pub(crate) struct Down16k {
     resampler: Fft<f32>,
     pending: Vec<f32>,
     scratch: Vec<f32>,
@@ -37,10 +38,12 @@ struct Down16k {
     /// Start-up samples still to drop from the front of the output.
     to_trim: usize,
     fed: u64,
+    /// Output samples already handed out by `drain_output`.
+    drained: u64,
 }
 
 impl Down16k {
-    fn new() -> Result<Self, TranscribeError> {
+    pub(crate) fn new() -> Result<Self, TranscribeError> {
         let resampler = Fft::<f32>::new(
             SAMPLE_RATE as usize,
             WHISPER_RATE as usize,
@@ -57,13 +60,20 @@ impl Down16k {
             out: Vec::new(),
             to_trim,
             fed: 0,
+            drained: 0,
         })
     }
 
-    fn feed(&mut self, samples: &[f32]) -> Result<(), TranscribeError> {
+    pub(crate) fn feed(&mut self, samples: &[f32]) -> Result<(), TranscribeError> {
         self.fed += samples.len() as u64;
         self.pending.extend_from_slice(samples);
         self.drain_full_chunks()
+    }
+
+    /// The 16 kHz samples produced since the last call.
+    pub(crate) fn drain_output(&mut self) -> Vec<f32> {
+        self.drained += self.out.len() as u64;
+        std::mem::take(&mut self.out)
     }
 
     fn drain_full_chunks(&mut self) -> Result<(), TranscribeError> {
@@ -89,7 +99,7 @@ impl Down16k {
 
     /// Flushes with silence until every input sample has produced its output, then cuts the result
     /// to exactly the length the input implies.
-    fn finish(self) -> Result<Vec<f32>, TranscribeError> {
+    pub(crate) fn finish(self) -> Result<Vec<f32>, TranscribeError> {
         self.flush_with(Self::silence_pass)
     }
 
@@ -107,7 +117,7 @@ impl Down16k {
     ) -> Result<Vec<f32>, TranscribeError> {
         let expected = (self.fed * u64::from(WHISPER_RATE)).div_ceil(u64::from(SAMPLE_RATE)) as usize;
         let mut idle_passes = 0;
-        while self.out.len() < expected {
+        while self.drained + (self.out.len() as u64) < expected as u64 {
             let before = self.out.len();
             pass(&mut self)?;
             if self.out.len() > before {
@@ -118,11 +128,11 @@ impl Down16k {
             if idle_passes > MAX_IDLE_FLUSH_PASSES {
                 return Err(resample_error(format!(
                     "the resampler stopped producing samples ({} of {expected} written)",
-                    self.out.len()
+                    self.drained + self.out.len() as u64
                 )));
             }
         }
-        self.out.truncate(expected);
+        self.out.truncate((expected as u64 - self.drained.min(expected as u64)) as usize);
         Ok(self.out)
     }
 }

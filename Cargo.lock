@@ -438,6 +438,7 @@ dependencies = [
  "tauri-plugin-notification",
  "tauri-plugin-single-instance",
  "thiserror 2.0.21",
+ "transcribe",
  "url",
  "uuid",
  "windows-native-keyring-store",

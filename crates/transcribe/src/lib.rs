@@ -3,6 +3,7 @@
 
 pub mod decode;
 pub mod speakers;
+pub mod stream;
 pub mod vad;
 pub mod whisper;
 pub mod writers;
@@ -14,7 +15,7 @@ use std::time::Instant;
 use recorder_core::mix::MixError;
 
 pub use speakers::Speakers;
-pub use writers::{Outputs, write_outputs};
+pub use writers::{Outputs, write_live_vtt, write_outputs};
 
 /// The language every transcript is forced to. Whisper's Tagalog handles Taglish best.
 pub const LANGUAGE: &str = "tl";
