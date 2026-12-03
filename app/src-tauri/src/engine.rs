@@ -48,7 +48,7 @@ const SINK_BLOCKS: usize = 1000;
 pub const SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
 const USAGE_FLUSH_EVERY: Duration = Duration::from_secs(60);
 /// How long Stop waits for the live transcript to finish its last chunk. After that the draft is
-/// saved as it stands and the model finishes in the background.
+/// saved as it stands and the model is cancelled.
 const LIVE_FINISH_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, thiserror::Error)]
@@ -432,7 +432,7 @@ fn finish_live(log: &Logger, id: uuid::Uuid, session: LiveSession, grace: Durati
     log.info(&format!(
         "recording={id} live transcript ended: {} segment(s){}{}",
         outcome.segments,
-        if outcome.still_running { ", still finishing in the background" } else { "" },
+        if outcome.still_running { ", the model was cancelled at the grace limit" } else { "" },
         outcome.vtt.as_ref().map(|p| format!(", saved to {}", p.display())).unwrap_or_default(),
     ));
     if let Some(failure) = &outcome.failure {
@@ -599,7 +599,24 @@ impl Engine {
             return;
         };
         let (log, id) = (self.log.clone(), active.manifest.client_recording_id);
-        thread::spawn(move || finish_live(&log, id, session, LIVE_FINISH_GRACE));
+        // The session moves into the closure; a spawn that fails hands it back through this slot
+        // so it can be finished inline with no wait (the model is cancelled at once).
+        let slot = Arc::new(Mutex::new(Some(session)));
+        let for_thread = slot.clone();
+        let log_for_thread = log.clone();
+        let spawned = thread::Builder::new().name("live-finish".into()).spawn(move || {
+            let taken = for_thread.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(session) = taken {
+                finish_live(&log_for_thread, id, session, LIVE_FINISH_GRACE);
+            }
+        });
+        if let Err(e) = spawned {
+            log.warn(&format!("recording={id} live transcript finish thread did not start: {e}"));
+            let taken = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(session) = taken {
+                finish_live(&log, id, session, Duration::ZERO);
+            }
+        }
     }
 
     /// Loads the usage counters from `path` and keeps writing them there.
@@ -1204,7 +1221,7 @@ impl Engine {
         }
 
         // Every writer has finished, so the live transcript has all the audio. It saves its draft
-        // here; a model still busy is let go on in the background (see `LiveSession::finish`).
+        // here; a model still busy at the grace limit is cancelled (see `LiveSession::finish`).
         if let Some(session) = active.live.take() {
             let grace = LIVE_FINISH_GRACE.min(limit.saturating_duration_since(Instant::now()));
             finish_live(&self.log, active.manifest.client_recording_id, session, grace);

@@ -434,8 +434,8 @@ pub struct LiveOutcome {
     pub dropped_ms: u64,
     /// Copies the recording's writers could not hand over.
     pub tap_dropped: u64,
-    /// The model was still working when the grace ran out. It finishes in the background and
-    /// rewrites the draft; what was ready is already saved.
+    /// The model was still working when the grace ran out. It was cancelled and dropped; what
+    /// was ready is saved, and the full transcript after Stop covers the rest.
     pub still_running: bool,
 }
 
