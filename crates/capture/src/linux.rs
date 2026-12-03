@@ -89,8 +89,9 @@ fn server_defaults() -> Result<(Option<String>, Option<String>)> {
         .connect(None, ContextFlags::NOFLAGS, None)
         .map_err(|e| pulse_error("could not reach PulseAudio", e))?;
 
+    let deadline = Instant::now() + PROBE_DEADLINE;
     loop {
-        iterate(&mut mainloop)?;
+        iterate(&mut mainloop, deadline)?;
         match context.get_state() {
             ContextState::Ready => break,
             ContextState::Failed | ContextState::Terminated => {
@@ -111,7 +112,7 @@ fn server_defaults() -> Result<(Option<String>, Option<String>)> {
         );
     });
     while operation.get_state() == OperationState::Running {
-        iterate(&mut mainloop)?;
+        iterate(&mut mainloop, deadline)?;
     }
     context.disconnect();
 
@@ -119,8 +120,21 @@ fn server_defaults() -> Result<(Option<String>, Option<String>)> {
     Ok(defaults)
 }
 
-fn iterate(mainloop: &mut Mainloop) -> Result<()> {
-    match mainloop.iterate(true) {
+/// How long one probe of the server may take. The microphone worker probes every few seconds and
+/// Stop joins that worker, so a stalled sound server must cost at most this, never a hang.
+const PROBE_DEADLINE: Duration = Duration::from_millis(500);
+const PROBE_STEP: Duration = Duration::from_millis(5);
+
+/// One non-blocking turn of the main loop, giving up once `deadline` has passed.
+fn iterate(mainloop: &mut Mainloop, deadline: Instant) -> Result<()> {
+    if Instant::now() >= deadline {
+        return Err(CaptureError::Device("PulseAudio did not answer in time".into()));
+    }
+    match mainloop.iterate(false) {
+        IterateResult::Success(0) => {
+            thread::sleep(PROBE_STEP);
+            Ok(())
+        }
         IterateResult::Success(_) => Ok(()),
         IterateResult::Quit(_) | IterateResult::Err(_) => {
             Err(CaptureError::Device("the PulseAudio connection closed".into()))
@@ -241,5 +255,57 @@ fn run(monitor: &str, sink: &BlockSink, stop: &AtomicBool, ready: &Sender<Result
             .collect();
         let captured_at = clock.stamp(Instant::now(), samples.len());
         sink.send(AudioBlock { samples, captured_at });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Run with `scripts/docker-run.sh --audio -- cargo test -p capture --features mic,system -- --ignored --test-threads=1 probe`.
+    #[test]
+    #[ignore = "needs the PulseAudio test server that scripts/docker-run.sh --audio starts"]
+    fn probe_of_a_reachable_server_answers_within_its_deadline() {
+        let started = Instant::now();
+        let (_, source) = server_defaults().expect("the test server answers");
+        assert!(started.elapsed() < PROBE_DEADLINE, "took {:?}", started.elapsed());
+        assert!(source.is_some_and(|s| !s.is_empty()), "the test server has a default source");
+    }
+
+    #[test]
+    #[ignore = "sets PULSE_SERVER; run alone with --test-threads=1"]
+    fn probe_of_a_server_that_never_answers_gives_up_at_the_deadline() {
+        let dir = std::env::temp_dir().join(format!("probe-stall-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("native");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let _held = thread::spawn(move || listener.accept().map(|(stream, _)| stream));
+        let before = std::env::var_os("PULSE_SERVER");
+        // SAFETY: the test is ignored by default and run single-threaded, so nothing reads the
+        // environment concurrently.
+        unsafe { std::env::set_var("PULSE_SERVER", format!("unix:{}", path.display())) };
+
+        let started = Instant::now();
+        let result = server_defaults();
+        let took = started.elapsed();
+
+        unsafe {
+            match before {
+                Some(v) => std::env::set_var("PULSE_SERVER", v),
+                None => std::env::remove_var("PULSE_SERVER"),
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(result.is_err(), "a silent server cannot answer: {result:?}");
+        assert!(took < PROBE_DEADLINE + Duration::from_millis(300), "gave up after {took:?}");
+    }
+
+    #[test]
+    fn probe_without_a_reachable_server_returns_inside_its_deadline() {
+        // No PulseAudio server in the plain test container: the connect is refused. With one
+        // present the probe answers. Either way it returns inside its deadline.
+        let started = Instant::now();
+        let _ = server_defaults();
+        assert!(started.elapsed() < PROBE_DEADLINE + Duration::from_millis(300), "took {:?}", started.elapsed());
     }
 }

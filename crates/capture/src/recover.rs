@@ -220,7 +220,7 @@ fn supervise<B: Backend>(
                 },
                 default(policy.poll_every) => {
                     let changed = match (&bound, backend.default_device()) {
-                        (Some(old), Some(new)) if *old != new => Some(new),
+                        (Some(old), Some(new)) if switched(old, &new) => Some(new),
                         _ => None,
                     };
                     if let Some(new) = changed {
@@ -260,6 +260,20 @@ fn supervise<B: Backend>(
             }
         }
     }
+}
+
+/// The part of a device id before its first ':' (`pulse`, `alsa`, `coreaudio`): which way of
+/// naming devices produced it.
+fn scheme(id: &str) -> &str {
+    id.split_once(':').map_or("", |(scheme, _)| scheme)
+}
+
+/// Whether the poll's answer shows the user picked another device. Ids from different schemes
+/// cannot be compared (on Linux the PulseAudio probe names the default source and cpal's ALSA
+/// fallback always says "alsa:default", so one failed probe would look like a switch and close a
+/// healthy stream): such an answer means "unchanged".
+fn switched(bound: &Device, now: &Device) -> bool {
+    bound.id != now.id && scheme(&bound.id) == scheme(&now.id)
 }
 
 #[cfg(test)]
@@ -497,6 +511,27 @@ mod tests {
         assert!(gaps[0].reason.contains("Headset"), "{}", gaps[0].reason);
         flowing(&rx);
         assert_eq!(handle.opens.load(Ordering::SeqCst), 2);
+        source.stop().unwrap();
+    }
+
+    #[test]
+    fn an_answer_in_another_naming_scheme_is_not_a_switch_but_a_same_scheme_change_is() {
+        let pulse = |name: &str| Device { id: format!("pulse:{name}"), name: name.into() };
+        let (mut source, handle, sink, rx) = started(Some(pulse("rec_test.monitor")));
+        // The sound server probe fails now and then, so the backend alternates schemes.
+        for _ in 0..4 {
+            handle.set_default(Some(Device { id: "alsa:default".into(), name: "default".into() }));
+            thread::sleep(FAST.poll_every * 2);
+            handle.set_default(Some(pulse("rec_test.monitor")));
+            thread::sleep(FAST.poll_every * 2);
+        }
+        assert!(sink.counters().gaps().is_empty(), "{:?}", sink.counters().gaps());
+        assert_eq!(handle.opens.load(Ordering::SeqCst), 1);
+        flowing(&rx);
+
+        handle.set_default(Some(pulse("second.monitor")));
+        until("the real switch", || sink.counters().gaps().first().is_some_and(|g| g.end.is_some()));
+        assert_eq!(sink.counters().gaps().len(), 1);
         source.stop().unwrap();
     }
 
