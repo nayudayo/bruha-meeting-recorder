@@ -39,15 +39,25 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libpulse-dev libasound2-dev pkg-config cmake ffmpeg
+          sudo apt-get install -y --no-install-recommends libpulse-dev libasound2-dev pkg-config cmake ffmpeg clang libclang-dev
 
       - uses: Swatinem/rust-cache@v2
 
       # The capture features turn on the real backend for each OS: PulseAudio on Linux, the Core
       # Audio process tap on macOS, WASAPI loopback on Windows. No runner has an audio device, so
       # the tests cover everything except the device itself.
-      - name: Test recorder-core and capture
-        run: cargo test -p recorder-core -p capture -p native-host --features capture/mic,capture/system
+      #
+      # `transcribe` builds whisper.cpp (whisper-rs) on every OS: Metal on the macOS runner, CPU on
+      # the others. Its bindgen step needs libclang; the Windows runner has LLVM installed and
+      # LIBCLANG_PATH points at it. The real-model test is #[ignore]d here (it needs a downloaded
+      # model); it runs in Docker.
+      - name: Point bindgen at LLVM
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo 'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> "$GITHUB_ENV"
+
+      - name: Test recorder-core, capture, transcribe and the CLI
+        run: cargo test -p recorder-core -p capture -p native-host -p transcribe -p recorder-cli --features capture/mic,capture/system
 
       # The advisory database is the same on every OS and the lockfile covers all of them, so one
       # leg audits. Warnings fail the job so a new "unmaintained" advisory is seen; the known ones

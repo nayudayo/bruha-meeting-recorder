@@ -14,7 +14,8 @@ use opus::{Channels, Decoder};
 use crate::encoder::{EncoderOpts, PartRoller};
 use crate::naming::{self, TrackKind};
 
-const SAMPLE_RATE: u32 = 48_000;
+/// The rate every recorded and mixed part is stored at.
+pub const SAMPLE_RATE: u32 = 48_000;
 /// The longest frame Opus can produce (120 ms).
 const MAX_FRAME_SAMPLES: usize = 5_760;
 const BLOCK_SAMPLES: usize = 9_600;
@@ -333,6 +334,28 @@ impl TrackReader {
     }
 }
 
+/// Streams the samples of one track's ordered parts (mono, [`SAMPLE_RATE`]) in blocks, with the
+/// same decode path the mixer uses: pre-skip dropped, a part's last packet padded to its stated
+/// length. Memory stays at one block however long the recording is.
+pub struct PartsDecoder {
+    track: TrackReader,
+}
+
+impl PartsDecoder {
+    pub fn new(parts: &[PathBuf]) -> Self {
+        Self { track: TrackReader::new(parts) }
+    }
+
+    /// The next `max` samples, fewer at the end of the track, and an empty block once it is done.
+    pub fn next_block(&mut self, max: usize) -> Result<Vec<f32>, MixError> {
+        self.track.fill(max)?;
+        let n = max.min(self.track.buf.len());
+        let block = self.track.buf[..n].to_vec();
+        self.track.consume(n);
+        Ok(block)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,6 +437,29 @@ mod tests {
 
     const PRESENT: f64 = 0.12;
     const ABSENT: f64 = 0.02;
+
+    #[test]
+    fn parts_decoder_streams_the_same_samples_as_a_whole_decode() {
+        let (root, input, _out) = dirs();
+        let opts = EncoderOpts { part_cap_bytes: 4096, ..EncoderOpts::default() };
+        let parts = write_track(&input, TrackKind::Mic, &tone(440.0, 0.3, 3 * RATE), opts);
+        assert!(parts.len() > 1, "the cap must split the track");
+        let whole = decode(&parts);
+
+        let mut streamed = Vec::new();
+        let mut decoder = PartsDecoder::new(&parts);
+        loop {
+            let block = decoder.next_block(7_777).unwrap();
+            if block.is_empty() {
+                break;
+            }
+            assert!(block.len() <= 7_777);
+            streamed.extend(block);
+        }
+        assert_eq!(streamed, whole);
+        assert!(decoder.next_block(10).unwrap().is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn both_tones_are_present_and_length_is_the_longer_track() {

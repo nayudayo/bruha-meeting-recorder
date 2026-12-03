@@ -20,4 +20,5 @@ live = ["dep:capture", "capture/mic", "capture/system"]
 capture = { workspace = true, optional = true }
 chrono.workspace = true
 recorder-core.workspace = true
+transcribe.workspace = true
 uuid.workspace = true

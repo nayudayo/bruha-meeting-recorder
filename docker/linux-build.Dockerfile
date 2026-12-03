@@ -1,6 +1,8 @@
 # Linux build and test image for the recorder (plan E1). Nothing here touches the host: the
 # image holds the Tauri, PulseAudio and ALSA dev libraries, so the PC3 host installs nothing.
 # Build it through scripts/docker-run.sh, which passes the host UID/GID.
+# clang and libclang-dev are for whisper-rs-sys (bindgen); espeak-ng makes the spoken test clip
+# for the transcribe integration test (it has no Tagalog voice, so the test uses `id`).
 FROM ubuntu:24.04
 
 ARG DEBIAN_FRONTEND=noninteractive
@@ -12,6 +14,7 @@ ARG NODE_VERSION=26.13.0
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         build-essential cmake pkg-config curl ca-certificates xz-utils \
+        clang libclang-dev espeak-ng \
         libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev \
         libpulse-dev pulseaudio pulseaudio-utils \
         libasound2-dev libasound2-plugins \

@@ -28,7 +28,10 @@ const USAGE: &str = "usage: recorder-cli record (--synthetic <secs> | --secs <n>
   --events: extension messages, one JSON object per line; `at` is milliseconds from the start\n\
        recorder-cli upload <dir> --server <url> --key <key>\n\
   upload: sends a saved recording folder with the same worker as the app; the last line is \
-`ready <id>` or `failed <reason>`";
+`ready <id>` or `failed <reason>`\n\
+       recorder-cli transcribe <dir> --model <ggml-*.bin> --vad <ggml-silero-*.bin> [--threads <n>] [--cpu]\n\
+  transcribe: writes `<base> - transcript.txt/.vtt/.json` beside the finished mixed recording; the \
+last line is `done <txt path> ...`";
 const SAMPLES_PER_SECOND: usize = 48_000;
 const MIC_HZ: f32 = 440.0;
 const MEETING_HZ: f32 = 660.0;
@@ -644,8 +647,141 @@ fn upload_dir(args: &UploadArgs) -> BoxResult<bool> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct TranscribeArgs {
+    dir: PathBuf,
+    model: PathBuf,
+    vad: PathBuf,
+    threads: Option<i32>,
+    cpu_only: bool,
+}
+
+fn parse_transcribe_args(args: &[String]) -> Result<TranscribeArgs, String> {
+    let mut it = args.iter();
+    if it.next().map(String::as_str) != Some("transcribe") {
+        return Err("missing command".into());
+    }
+    let (mut dir, mut model, mut vad, mut threads, mut cpu_only) = (None, None, None, None, false);
+    while let Some(arg) = it.next() {
+        let mut value = |name: &str| {
+            it.next()
+                .cloned()
+                .ok_or_else(|| format!("{name} needs a value"))
+        };
+        match arg.as_str() {
+            "--model" => model = Some(PathBuf::from(value("--model")?)),
+            "--vad" => vad = Some(PathBuf::from(value("--vad")?)),
+            "--threads" => {
+                let raw = value("--threads")?;
+                let n: i32 = raw
+                    .parse()
+                    .map_err(|_| format!("--threads wants a whole number, got `{raw}`"))?;
+                if n < 1 {
+                    return Err("--threads must be at least 1".into());
+                }
+                threads = Some(n);
+            }
+            "--cpu" => cpu_only = true,
+            flag if flag.starts_with("--") => return Err(format!("unknown option `{flag}`")),
+            folder if dir.is_none() => dir = Some(PathBuf::from(folder)),
+            _ => return Err("transcribe takes one recording folder".into()),
+        }
+    }
+    Ok(TranscribeArgs {
+        dir: dir.ok_or("a recording folder is required")?,
+        model: model.ok_or("--model is required")?,
+        vad: vad.ok_or("--vad is required")?,
+        threads,
+        cpu_only,
+    })
+}
+
+/// The catalogue id a model file stands for: `ggml-small-q8_0.bin` is `small-q8_0`.
+fn model_id_of(model: &Path) -> String {
+    let stem = model
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    stem.strip_prefix("ggml-").unwrap_or(&stem).to_string()
+}
+
+/// The recording's base name: its manifest file name without the ` - recording.json` ending.
+fn base_of(manifest: &Path) -> BoxResult<String> {
+    let name = manifest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    name.strip_suffix(naming::MANIFEST_SUFFIX)
+        .map(str::to_string)
+        .ok_or_else(|| format!("{} is not a recording manifest", manifest.display()).into())
+}
+
+/// Transcribes the mixed recording in a folder and writes the three transcript files beside it.
+fn transcribe_dir(args: &TranscribeArgs) -> BoxResult<()> {
+    let manifest = manifest_in(&args.dir)?;
+    let base = base_of(&manifest)?;
+    let parts = recorder_core::mix::complete_parts(&args.dir, &base).ok_or_else(|| {
+        format!(
+            "{} has no finished mixed recording; the app mixes it when you open the recording",
+            args.dir.display()
+        )
+    })?;
+    let sidecar = args.dir.join(recorder_core::sidecar::jsonl_file(&base));
+    let speakers = sidecar.is_file().then_some(sidecar);
+
+    let mut opts = transcribe::TranscribeOpts::new(model_id_of(&args.model));
+    if let Some(threads) = args.threads {
+        opts.threads = threads;
+    }
+    opts.use_gpu = !args.cpu_only;
+
+    println!("transcribing {} parts with {}", parts.len(), opts.model_id);
+    let last_step = std::cell::Cell::new(None::<u32>);
+    let progress = |fraction: f32| {
+        let step = (fraction * 10.0) as u32 * 10;
+        if last_step.get() != Some(step) {
+            last_step.set(Some(step));
+            println!("transcribing {step}%");
+        }
+    };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let transcript = transcribe::transcribe_file(
+        &parts,
+        speakers.as_deref(),
+        &args.model,
+        &args.vad,
+        &opts,
+        &progress,
+        &cancel,
+    )?;
+    let outputs = transcribe::write_outputs(&args.dir, &base, &transcript)?;
+    println!(
+        "done {} ({} segments, {:.2}x real time)",
+        outputs.txt.display(),
+        transcript.segments.len(),
+        transcript.rtf
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("transcribe") {
+        let parsed = match parse_transcribe_args(&args) {
+            Ok(p) => p,
+            Err(msg) => {
+                eprintln!("error: {msg}\n{USAGE}");
+                return ExitCode::from(2);
+            }
+        };
+        return match transcribe_dir(&parsed) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.first().map(String::as_str) == Some("upload") {
         let parsed = match parse_upload_args(&args) {
             Ok(p) => p,
@@ -825,6 +961,75 @@ mod tests {
         assert!(err.contains("no live capture"), "{err}");
         assert_eq!(fs::read_dir(&out).unwrap().count(), 0, "no folder was created");
         fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn parses_a_transcribe_command() {
+        let parsed = parse_transcribe_args(&args(&[
+            "transcribe", "rec dir", "--model", "m/ggml-small-q8_0.bin", "--vad", "m/v.bin", "--threads", "6", "--cpu",
+        ]))
+        .unwrap();
+        assert_eq!(
+            parsed,
+            TranscribeArgs {
+                dir: PathBuf::from("rec dir"),
+                model: PathBuf::from("m/ggml-small-q8_0.bin"),
+                vad: PathBuf::from("m/v.bin"),
+                threads: Some(6),
+                cpu_only: true,
+            }
+        );
+        let plain = parse_transcribe_args(&args(&["transcribe", "d", "--model", "m", "--vad", "v"])).unwrap();
+        assert_eq!((plain.threads, plain.cpu_only), (None, false));
+    }
+
+    #[test]
+    fn rejects_bad_transcribe_input_with_a_reason() {
+        for (bad, reason) in [
+            (args(&["transcribe", "--model", "m", "--vad", "v"]), "folder"),
+            (args(&["transcribe", "d", "--vad", "v"]), "--model"),
+            (args(&["transcribe", "d", "--model", "m"]), "--vad"),
+            (args(&["transcribe", "d", "--model", "m", "--vad", "v", "--threads", "0"]), "at least 1"),
+            (args(&["transcribe", "d", "--model", "m", "--vad", "v", "--threads", "x"]), "whole number"),
+            (args(&["transcribe", "d", "e", "--model", "m", "--vad", "v"]), "one recording folder"),
+            (args(&["transcribe", "d", "--model", "m", "--vad", "v", "--gpu"]), "unknown option"),
+            (args(&["transcribe", "d", "--model"]), "needs a value"),
+        ] {
+            let err = parse_transcribe_args(&bad).unwrap_err();
+            assert!(err.contains(reason), "{bad:?} gave {err}");
+        }
+    }
+
+    #[test]
+    fn a_model_file_name_gives_its_catalogue_id() {
+        assert_eq!(model_id_of(Path::new("/x/ggml-small-q8_0.bin")), "small-q8_0");
+        assert_eq!(model_id_of(Path::new("/x/ggml-large-v3-turbo-q5_0.bin")), "large-v3-turbo-q5_0");
+        assert_eq!(model_id_of(Path::new("/x/custom.bin")), "custom");
+    }
+
+    #[test]
+    fn the_base_name_comes_from_the_manifest_name() {
+        assert_eq!(
+            base_of(Path::new("/r/2026-12-03 10.00 Sync - recording.json")).unwrap(),
+            "2026-12-03 10.00 Sync"
+        );
+        assert!(base_of(Path::new("/r/notes.json")).is_err());
+    }
+
+    #[test]
+    fn a_folder_without_a_finished_mix_is_refused_with_the_reason() {
+        let dir = temp_dir();
+        fs::write(dir.join("A - recording.json"), b"{}").unwrap();
+        let err = transcribe_dir(&TranscribeArgs {
+            dir: dir.clone(),
+            model: PathBuf::from("m"),
+            vad: PathBuf::from("v"),
+            threads: None,
+            cpu_only: true,
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("no finished mixed recording"), "{err}");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

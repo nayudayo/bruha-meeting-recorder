@@ -25,3 +25,4 @@ uuid = { version = "1", features = ["v4", "serde"] }
 capture = { path = "crates/capture" }
 native-host = { path = "crates/native-host" }
 recorder-core = { path = "crates/recorder-core" }
+transcribe = { path = "crates/transcribe" }
