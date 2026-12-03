@@ -137,7 +137,7 @@ Speed labels show measured real-time factors only. Until a Mac and Windows measu
 6. Upload: the transcript VTT uploads as file kind `transcript` (content type `text/vtt`, already in the bucket allowlist, so the bucket config does not change).
    - The recording's server id is saved in `recording.json` or the upload queue when the first create succeeds.
    - The transcript then goes through the append endpoint once the recording is ready.
-   - A re-transcribe replaces the server transcript (same kind, part 1).
+   - A re-transcribe replaces the server transcript (amended 2026-12-03 after Task 5: each append takes the next free part of kind `transcript`; the row shows only the newest confirmed one).
    - "Upload after recording" Off also skips transcript upload.
 7. Append endpoint `POST /os/api/recordings/{id}/files`:
    - Recorder key auth. Only the recording's owner may append.
@@ -145,6 +145,11 @@ Speed labels show measured real-time factors only. Until a Mac and Windows measu
    - The same size cap, MIME check and daily budget as create.
    - Returns signed upload targets. Confirm uses the existing confirm route.
    - Replacing an existing ready transcript marks the old object for removal after the new one is confirmed.
+   - Amended 2026-12-03 after Task 5, because `bruha_app` may update only `status`/`pending_since` and the (recording, kind, part) key stays unique:
+     - A replace inserts the next free part (N+1) instead of rewriting part 1.
+     - A recording holds at most 20 transcript versions over its life; after that append answers 409 `too_many_versions`.
+     - The create call refuses `transcript` (`RECORDING_CREATE_KINDS`), so transcripts arrive only through append.
+     - The request-body reader is shared by both routes in `_lib/http.ts`.
    - Tests cover signed-out, other-owner, wrong kind, too large, and missing recording.
 8. Window: one main window `main` (vanilla TS + vite like the existing windows, bruhaOS os look per D9 and DESIGN.md).
    - Library is the default view.
