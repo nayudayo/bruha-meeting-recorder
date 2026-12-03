@@ -43,12 +43,20 @@ pub enum MixError {
     Encode(#[from] crate::Error),
 }
 
+/// A finished mix. The mix counts as done once its completion marker is written; a work folder
+/// that could not be removed afterwards is reported here instead of failing the mix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MixOutcome {
+    pub parts: Vec<PathBuf>,
+    pub leftover_work_dir: Option<PathBuf>,
+}
+
 pub fn mix_tracks(
     mic_parts: &[PathBuf],
     meeting_parts: &[PathBuf],
     out_dir: &Path,
     base: &str,
-) -> Result<Vec<PathBuf>, MixError> {
+) -> Result<MixOutcome, MixError> {
     mix_tracks_with_opts(mic_parts, meeting_parts, out_dir, base, EncoderOpts::default())
 }
 
@@ -64,24 +72,43 @@ pub fn mix_tracks_with_opts(
     out_dir: &Path,
     base: &str,
     opts: EncoderOpts,
-) -> Result<Vec<PathBuf>, MixError> {
+) -> Result<MixOutcome, MixError> {
     if mic_parts.is_empty() && meeting_parts.is_empty() {
         return Err(MixError::NoInput);
     }
+    clear_stale_work_dirs(out_dir);
     let work = out_dir.join(format!("{WORK_DIR_PREFIX}{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&work).map_err(|e| MixError::Io { path: work.clone(), source: e })?;
 
     let written = encode_mix(mic_parts, meeting_parts, &work, base, opts)
         .and_then(|staged| publish(&staged, out_dir, base));
     match written {
-        Ok(final_paths) => {
-            fs::remove_dir(&work).map_err(|e| MixError::Io { path: work, source: e })?;
-            Ok(final_paths)
-        }
+        Ok(parts) => Ok(MixOutcome { parts, leftover_work_dir: remove_work_dir(&work) }),
         Err(e) => {
-            // The mix error is the one worth reporting; a leftover work folder is harmless.
+            // The mix error is the one worth reporting; the next mix clears a leftover folder.
             let _ = fs::remove_dir_all(&work);
             Err(e)
+        }
+    }
+}
+
+/// Removes this mix's work folder once its parts are published. A failure here never fails the
+/// finished mix; the folder comes back to the caller so it can log it.
+fn remove_work_dir(work: &Path) -> Option<PathBuf> {
+    fs::remove_dir(work).err().map(|_| work.to_path_buf())
+}
+
+/// Folders an earlier, interrupted mix left behind. Best effort: one that cannot be removed
+/// stays, and the mix goes on.
+fn clear_stale_work_dirs(out_dir: &Path) {
+    let Ok(entries) = fs::read_dir(out_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_work_dir = entry.file_name().to_string_lossy().starts_with(WORK_DIR_PREFIX)
+            && entry.file_type().is_ok_and(|t| t.is_dir());
+        if is_work_dir {
+            let _ = fs::remove_dir_all(entry.path());
         }
     }
 }
@@ -314,6 +341,25 @@ mod tests {
 
     const RATE: usize = 48_000;
 
+    fn mix_tracks(
+        mic: &[PathBuf],
+        meeting: &[PathBuf],
+        out: &Path,
+        base: &str,
+    ) -> Result<Vec<PathBuf>, MixError> {
+        super::mix_tracks(mic, meeting, out, base).map(|o| o.parts)
+    }
+
+    fn mix_tracks_with_opts(
+        mic: &[PathBuf],
+        meeting: &[PathBuf],
+        out: &Path,
+        base: &str,
+        opts: EncoderOpts,
+    ) -> Result<Vec<PathBuf>, MixError> {
+        super::mix_tracks_with_opts(mic, meeting, out, base, opts).map(|o| o.parts)
+    }
+
     fn temp_dir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rc-mix-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -544,6 +590,47 @@ mod tests {
         std::fs::remove_dir_all(&first[1]).unwrap();
         let again = mix_tracks_with_opts(&mic, &[], &out, "rec", small).unwrap();
         assert_eq!(complete_parts(&out, "rec"), Some(again));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_clean_mix_reports_no_leftover_work_folder() {
+        let (root, input, out) = dirs();
+        let mic = write_track(&input, TrackKind::Mic, &tone(440.0, 0.3, RATE), EncoderOpts::default());
+        let outcome = super::mix_tracks(&mic, &[], &out, "rec").unwrap();
+        assert_eq!(outcome.leftover_work_dir, None);
+        assert_eq!(outcome.parts, vec![out.join("rec - recording.ogg")]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_work_folder_that_cannot_be_removed_is_returned_not_raised() {
+        let root = temp_dir();
+        let stuck = root.join(".mix-stuck");
+        std::fs::create_dir_all(&stuck).unwrap();
+        std::fs::write(stuck.join("dropped-by-someone"), b"x").unwrap();
+        assert_eq!(remove_work_dir(&stuck), Some(stuck.clone()));
+
+        let empty = root.join(".mix-empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert_eq!(remove_work_dir(&empty), None);
+        assert!(!empty.exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_next_mix_clears_a_stale_work_folder() {
+        let (root, input, out) = dirs();
+        let stale = out.join(".mix-left-by-a-crash");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("half.ogg"), b"half").unwrap();
+        let keep = out.join("rec - recording.json");
+        std::fs::write(&keep, b"{}").unwrap();
+
+        let mic = write_track(&input, TrackKind::Mic, &tone(440.0, 0.3, RATE), EncoderOpts::default());
+        super::mix_tracks(&mic, &[], &out, "rec").unwrap();
+        assert!(!stale.exists());
+        assert!(keep.exists(), "only work folders are cleared");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

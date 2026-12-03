@@ -13,6 +13,14 @@ fn ffprobe_available() -> bool {
         .unwrap_or(false)
 }
 
+fn ffmpeg_available() -> bool {
+    Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
 fn probe(path: &Path) -> serde_json::Value {
     let out = Command::new("ffprobe")
         .args([
@@ -56,7 +64,9 @@ fn mixed_file_probes_as_mono_48k_opus_of_the_longer_track() {
     let meeting = track(&dir, TrackKind::Meeting, 1000.0, 2);
 
     let out = dir.join("out");
-    let parts = mix_tracks(&mic, &meeting, &out, "rec").unwrap();
+    let outcome = mix_tracks(&mic, &meeting, &out, "rec").unwrap();
+    assert_eq!(outcome.leftover_work_dir, None);
+    let parts = outcome.parts;
     assert_eq!(parts.len(), 1);
 
     let info = probe(&parts[0]);
@@ -67,13 +77,22 @@ fn mixed_file_probes_as_mono_48k_opus_of_the_longer_track() {
     let duration: f64 = info["format"]["duration"].as_str().unwrap().parse().unwrap();
     assert!((2.95..=3.05).contains(&duration), "duration {duration}");
 
-    let decode = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(&parts[0])
-        .args(["-f", "null", "-"])
-        .output();
-    if let Ok(result) = decode {
-        assert!(result.status.success() && result.stderr.is_empty());
+    if ffmpeg_available() {
+        let decoded = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&parts[0])
+            .args(["-f", "f32le", "-ac", "1", "-ar", "48000", "-"])
+            .output()
+            .expect("ffmpeg runs");
+        assert!(
+            decoded.status.success(),
+            "ffmpeg failed to decode the mixed file: {}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        let seconds = decoded.stdout.len() as f64 / 4.0 / 48_000.0;
+        assert!((2.9..=3.1).contains(&seconds), "decoded {seconds} s");
+    } else {
+        println!("SKIPPED: ffmpeg not found, decode check not run");
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
