@@ -181,7 +181,7 @@ Speed labels show measured real-time factors only. Until a Mac and Windows measu
 - `app/src-tauri/src/library.rs` (new commands)
 - tests
 **Produces:**
-- `library::scan(root: &Path) -> Vec<LibraryEntry>`. `LibraryEntry { folder, base, title, started_at, duration_ms, source, mixed: Option<Vec<PathBuf>>, tracks, speakers: bool, transcript: TranscriptState, live_transcript: bool, upload: UploadState }`.
+- `library::scan(root: &Path, queue: &UploadQueue) -> Vec<LibraryEntry>` (amended after review: the scan reads queue state through a parameter). `LibraryEntry { folder, base, title, started_at, duration_ms, source, status: ManifestStatus, mixed: Option<Vec<PathBuf>>, tracks, speakers: bool, transcript: TranscriptState, live_transcript: bool, upload: UploadState }`.
 - The scan reads `recording.json`, `mix::complete_parts`, transcript files and the upload queue. It never mixes or writes.
 - A post-Stop step that mixes under the folder lock, whether or not upload is on.
 - A command `ensure_mixed(folder)` for older recordings, run when the user plays or transcribes one.
