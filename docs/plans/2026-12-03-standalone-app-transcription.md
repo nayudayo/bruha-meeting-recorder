@@ -208,7 +208,7 @@ Speed labels show measured real-time factors only. Until a Mac and Windows measu
 - `transcribe::transcribe_file(audio_parts: &[PathBuf], speakers: Option<&Path>, model: &Path, vad: &Path, opts: &TranscribeOpts, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Result<Transcript, TranscribeError>`.
 - `Transcript { segments: Vec<Segment{start_ms,end_ms,text,speaker:Option<String>}>, model_id, language, rtf }`.
 - `transcribe::write_outputs(dir, base, &Transcript) -> Result<Outputs>`, atomic.
-- `TranscribeOpts { language: "tl", threads, use_gpu, initial_prompt: Option<String> }`.
+- `TranscribeOpts { language: "tl", threads, use_gpu, initial_prompt: Option<String>, model_id }` (amended after review: `model_id` added so the transcript records it; `Transcript` also carries `created_at` for the JSON, and `recorder-core` exposes `mix::PartsDecoder` + `mix::SAMPLE_RATE` so the decode path is shared, not copied).
 - Decoding reuses recorder-core's Ogg/Opus decoder (the `mix.rs` decode path), resampled 48 kHz → 16 kHz.
 - whisper-rs 0.16, with the `metal` feature on macOS targets only.
 **Tests:**
