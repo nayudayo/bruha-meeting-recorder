@@ -171,7 +171,7 @@ Speed labels show measured real-time factors only. Until a Mac and Windows measu
 | 2 | Transcription crate (whisper-rs) and CLI | pending | — | — |
 | 3 | Model catalogue and downloader | pending | — | — |
 | 4 | Live transcription pipeline | pending | — | — |
-| 5 | bruhaOS: migration 0035, transcript kind, append endpoint | pending | — | — |
+| 5 | bruhaOS: migration 0035, transcript kind, append endpoint | done (0035 applied to the shared local DB only; prod apply is the hub's, before deploy) | bruhaOS 1869708 | 2026-12-03 |
 | 6 | Client: transcript upload via append | pending | — | — |
 | 7 | App window: Library, Record, Engines, Transcript, Live views | pending | — | — |
 | 8 | Security Audit: downloader, asset scope, IPC, append endpoint | pending | — | — |
