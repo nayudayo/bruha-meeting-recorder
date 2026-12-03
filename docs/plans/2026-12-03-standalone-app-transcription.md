@@ -350,7 +350,9 @@ Fix MEDIUM and above through an sdd fix task, as before.
 - `crates/capture/src/*`: the mic source, the per-OS device-change handling, `align.rs`.
 - `crates/recorder-core/src/{manifest.rs, state.rs}`.
 - `app/src-tauri/src/{engine.rs, tray.rs, recovery.rs}`.
-- `crates/recorder-cli/src/*`: only if it shares the failing path.
+- `crates/recorder-cli/src/*`: only if it shares the failing path (amended: `main.rs` and `live.rs` record `mic_gaps`).
+- `crates/recorder-core/src/{mix.rs, library.rs, upload.rs}` and `app/src-tauri/src/{library.rs, uploader.rs, recovery.rs}` (amended: the mixer's damaged-mic tolerance and the new manifest field and mixer event have to compile through these).
+- `crates/capture/src/recover.rs` (new: the mic reopen supervisor).
 - `README.md`, `DESIGN.md`.
 - Tests.
 
