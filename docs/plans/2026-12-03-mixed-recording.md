@@ -36,7 +36,7 @@ plan_type: full
 
 | # | Task | Status | Commit | Date |
 |---|------|--------|--------|------|
-| 1 | Mixer in recorder-core | pending | — | — |
+| 1 | Mixer in recorder-core | done | 3a73caf | 2026-12-03 |
 | 2 | Upload set, fallback, recovery, CLI and default address | pending | — | — |
 | 3 | bruhaOS: migration 0034, `mixed` kind, single Download | pending | — | — |
 | 4 | e2e on the new set, CI and installers | pending | — | — |
