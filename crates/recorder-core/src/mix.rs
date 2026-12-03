@@ -55,8 +55,9 @@ pub fn mix_tracks(
 /// Same as [`mix_tracks`] with explicit encoder options (tests use a small part cap).
 ///
 /// The parts are written into a work folder inside `out_dir` and renamed into place only after the
-/// whole mix succeeded, part 1 last, so a crash never leaves a half file under a final name and
-/// part 1 existing means the set is complete.
+/// whole mix succeeded, then a completion marker is written last. Only [`complete_parts`] says
+/// whether a set can be reused; a crash or a failed rename leaves no marker, so the set counts as
+/// incomplete and the next call here replaces it.
 pub fn mix_tracks_with_opts(
     mic_parts: &[PathBuf],
     meeting_parts: &[PathBuf],
@@ -116,7 +117,16 @@ fn encode_mix(
     Ok(roller.finish()?.into_iter().map(|f| f.path).collect())
 }
 
+/// Puts the staged parts under their final names. The completion marker goes first (an old set
+/// stops counting as complete the moment its files start changing) and is written last, after every
+/// rename succeeded, so a set without a valid marker is never reused.
 fn publish(staged: &[PathBuf], out_dir: &Path, base: &str) -> Result<Vec<PathBuf>, MixError> {
+    let marker = out_dir.join(naming::mixed_marker_file(base));
+    match fs::remove_file(&marker) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(MixError::Io { path: marker, source: e }),
+    }
     let finals: Vec<PathBuf> = (1u32..)
         .zip(staged)
         .map(|(part, _)| out_dir.join(naming::mixed_file(base, part)))
@@ -130,7 +140,46 @@ fn publish(staged: &[PathBuf], out_dir: &Path, base: &str) -> Result<Vec<PathBuf
     for (from, to) in staged.iter().zip(&finals).rev() {
         fs::rename(from, to).map_err(|e| MixError::Io { path: to.clone(), source: e })?;
     }
+    write_marker(&marker, &finals)?;
     Ok(finals)
+}
+
+fn write_marker(marker: &Path, parts: &[PathBuf]) -> Result<(), MixError> {
+    let io = |path: &Path, source| MixError::Io { path: path.to_path_buf(), source };
+    let mut body = String::new();
+    for part in parts {
+        let bytes = fs::metadata(part).map_err(|e| io(part, e))?.len();
+        let name = part.file_name().unwrap_or_default().to_string_lossy();
+        body.push_str(&format!("{bytes}\t{name}\n"));
+    }
+    let temp = marker.with_extension("tmp");
+    fs::write(&temp, body).map_err(|e| io(&temp, e))?;
+    fs::rename(&temp, marker).map_err(|e| io(marker, e))
+}
+
+/// The parts of a finished mix in `out_dir`, in order, or `None` when there is no complete set:
+/// no marker, an unreadable marker, or a listed part that is missing or has a different size.
+/// A caller that wants to reuse a mix must go through this, never look for `<base> - recording.ogg`.
+pub fn complete_parts(out_dir: &Path, base: &str) -> Option<Vec<PathBuf>> {
+    let body = fs::read_to_string(out_dir.join(naming::mixed_marker_file(base))).ok()?;
+    let mut parts = Vec::new();
+    for line in body.lines() {
+        let (bytes, name) = line.split_once('\t')?;
+        let path = out_dir.join(name);
+        if fs::metadata(&path).ok()?.len() != bytes.parse::<u64>().ok()? {
+            return None;
+        }
+        parts.push(path);
+    }
+    let expected: Vec<PathBuf> = (1u32..)
+        .zip(&parts)
+        .map(|(part, _)| out_dir.join(naming::mixed_file(base, part)))
+        .collect();
+    (!parts.is_empty() && parts == expected).then_some(parts)
+}
+
+pub fn is_complete(out_dir: &Path, base: &str) -> bool {
+    complete_parts(out_dir, base).is_some()
 }
 
 /// Soft peak limiter: untouched below the knee, then bent with `tanh` so the output can never
@@ -427,7 +476,8 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         names.sort();
-        assert_eq!(names.len(), parts.len(), "no temp files left behind: {names:?}");
+        assert_eq!(names.len(), parts.len() + 1, "only the parts and the marker: {names:?}");
+        assert!(names.contains(&naming::mixed_marker_file("rec")), "{names:?}");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -442,6 +492,58 @@ mod tests {
         let second = mix_tracks(&mic, &[], &out, "rec").unwrap();
         assert_eq!(second.len(), 1);
         assert!(!out.join("rec - recording part 2.ogg").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_finished_mix_is_complete_and_lists_its_parts() {
+        let (root, input, out) = dirs();
+        let mic = write_track(&input, TrackKind::Mic, &tone(440.0, 0.3, 3 * RATE), EncoderOpts::default());
+        assert!(complete_parts(&out, "rec").is_none(), "nothing mixed yet");
+        let small = EncoderOpts { part_cap_bytes: 4096, ..EncoderOpts::default() };
+        let parts = mix_tracks_with_opts(&mic, &[], &out, "rec", small).unwrap();
+        assert!(parts.len() >= 2);
+        assert_eq!(complete_parts(&out, "rec"), Some(parts));
+        assert!(is_complete(&out, "rec"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_set_missing_a_part_or_changed_in_size_is_incomplete() {
+        let (root, input, out) = dirs();
+        let mic = write_track(&input, TrackKind::Mic, &tone(440.0, 0.3, 3 * RATE), EncoderOpts::default());
+        let small = EncoderOpts { part_cap_bytes: 4096, ..EncoderOpts::default() };
+        let parts = mix_tracks_with_opts(&mic, &[], &out, "rec", small).unwrap();
+
+        let last = parts.last().unwrap();
+        let bytes = std::fs::read(last).unwrap();
+        std::fs::write(last, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(!is_complete(&out, "rec"), "a part with a different size");
+
+        std::fs::write(last, &bytes).unwrap();
+        assert!(is_complete(&out, "rec"));
+        std::fs::remove_file(last).unwrap();
+        assert!(!is_complete(&out, "rec"), "a missing part");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_publish_leaves_the_set_incomplete_and_a_remix_repairs_it() {
+        let (root, input, out) = dirs();
+        let mic = write_track(&input, TrackKind::Mic, &tone(440.0, 0.3, 3 * RATE), EncoderOpts::default());
+        let small = EncoderOpts { part_cap_bytes: 4096, ..EncoderOpts::default() };
+        let first = mix_tracks_with_opts(&mic, &[], &out, "rec", small).unwrap();
+        assert!(first.len() >= 2 && is_complete(&out, "rec"));
+
+        // A non-empty folder where part 2 belongs makes the rename of part 2 fail.
+        std::fs::remove_file(&first[1]).unwrap();
+        std::fs::create_dir_all(first[1].join("blocker")).unwrap();
+        assert!(mix_tracks_with_opts(&mic, &[], &out, "rec", small).is_err());
+        assert!(!is_complete(&out, "rec"), "a half-published set must not count as complete");
+
+        std::fs::remove_dir_all(&first[1]).unwrap();
+        let again = mix_tracks_with_opts(&mic, &[], &out, "rec", small).unwrap();
+        assert_eq!(complete_parts(&out, "rec"), Some(again));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

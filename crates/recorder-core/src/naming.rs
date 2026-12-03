@@ -65,6 +65,10 @@ pub fn mixed_file(base: &str, part: u32) -> String {
     }
 }
 
+pub fn mixed_marker_file(base: &str) -> String {
+    format!("{base} - recording.mixed-complete")
+}
+
 pub fn manifest_file(base: &str) -> String {
     format!("{base} - recording.json")
 }
