@@ -478,7 +478,7 @@ mod tests {
             status: ManifestStatus::Complete,
         };
         manifest::write_atomic(&dir.join(naming::manifest_file(BASE)), &m).unwrap();
-        std::fs::canonicalize(&dir).unwrap()
+        dir
     }
 
     struct FakeEnv {
@@ -607,10 +607,6 @@ mod tests {
         (Transcriber::new(env.clone(), backend.clone(), root.0.clone()), env, backend)
     }
 
-    fn real(dir: &Path) -> PathBuf {
-        std::fs::canonicalize(dir).unwrap()
-    }
-
     #[test]
     fn a_job_mixes_transcribes_writes_the_three_files_records_the_speed_and_hands_the_vtt_to_the_uploader() {
         let root = root();
@@ -630,7 +626,7 @@ mod tests {
         assert_eq!(parts, vec![dir.join(naming::mixed_file(BASE, 1))], "it transcribes the mixed file");
         assert_eq!(*backend.rtf.lock().unwrap(), vec![("fake-model".to_string(), 0.25)]);
 
-        let phases = env.phases(&real(&dir));
+        let phases = env.phases(&dir);
         assert_eq!(phases.first(), Some(&Phase::Queued));
         assert!(phases.contains(&Phase::Preparing));
         assert!(phases.contains(&Phase::Transcribing { percent: 50 }));
@@ -774,7 +770,7 @@ mod tests {
         assert!(t.process_next());
         assert!(!t.process_next());
         assert_eq!(backend.ran.load(Ordering::SeqCst), 1);
-        assert_eq!(env.phases(&real(&second)), vec![Phase::Queued, Phase::Cancelled]);
+        assert_eq!(env.phases(&second), vec![Phase::Queued, Phase::Cancelled]);
         assert!(!second.join(naming::transcript_file(BASE, "vtt")).exists());
     }
 

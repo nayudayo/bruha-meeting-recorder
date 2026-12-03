@@ -46,6 +46,9 @@ pub enum TranscriptUploadState {
     LocalOnly,
     /// The recording is on bruhaOS and no transcript has been queued.
     NotQueued,
+    /// Waiting for the recording's own upload, which has failed and needs a retry. The window
+    /// shows [`upload::MSG_TRANSCRIPT_WAITING`].
+    WaitingForRecording,
     Queued,
     Uploading,
     Failed(String),
@@ -141,7 +144,12 @@ fn transcript_upload_state(queue: &UploadQueue, manifest_path: &Path, dir: &Path
     let newest = queue.items().iter().rev().find(|i| i.manifest_path == manifest_path && i.is_transcript());
     match newest.map(|i| item_state(&i.state)) {
         None => TranscriptUploadState::NotQueued,
-        Some(UploadState::Queued) => TranscriptUploadState::Queued,
+        Some(UploadState::Queued) => {
+            // A transcript goes up after its recording. While that has failed and waits for a
+            // retry, say so instead of showing a transcript that seems to be about to go.
+            let recording_failed = matches!(upload_state(queue, manifest_path), UploadState::Failed(_));
+            if recording_failed { TranscriptUploadState::WaitingForRecording } else { TranscriptUploadState::Queued }
+        }
         Some(UploadState::Uploading) => TranscriptUploadState::Uploading,
         Some(UploadState::Failed(why)) => TranscriptUploadState::Failed(why),
         Some(UploadState::Dropped(why)) => TranscriptUploadState::Dropped(why),
@@ -502,6 +510,26 @@ mod tests {
             assert_eq!(entry.transcript_upload, expected);
             assert_eq!(entry.upload, UploadState::Done, "the recording's own state is not the transcript's");
         }
+    }
+
+    #[test]
+    fn a_transcript_behind_a_failed_recording_upload_says_it_is_waiting_for_the_recording() {
+        let root = Root::new();
+        let (dir, base) = fake(&root, "queued", "2026-12-01T14:30:05+08:00", ManifestStatus::Complete);
+        let manifest_path = dir.join(naming::manifest_file(&base));
+        let mut queue = UploadQueue::new(root.0.join("queue.json"));
+        queue.enqueue(manifest_path.clone());
+        let recording = queue.items()[0].id;
+        let server_id = Uuid::new_v4();
+        upload::save_server_id(&dir, &base, server_id).unwrap();
+        queue.enqueue_transcript(manifest_path, server_id, naming::transcript_file(&base, "vtt"));
+
+        queue.mark(recording, ItemState::Failed { attempts: 8, last_error: "No connection".into(), next_at: None });
+        assert_eq!(scan(&root.0, &queue)[0].transcript_upload, TranscriptUploadState::WaitingForRecording);
+        queue.mark(recording, ItemState::Queued);
+        assert_eq!(scan(&root.0, &queue)[0].transcript_upload, TranscriptUploadState::Queued);
+        queue.mark(recording, ItemState::Done);
+        assert_eq!(scan(&root.0, &queue)[0].transcript_upload, TranscriptUploadState::Queued);
     }
 
     #[test]

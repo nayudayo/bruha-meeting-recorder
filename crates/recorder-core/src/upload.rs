@@ -62,6 +62,8 @@ const MSG_BAD_ANSWER: &str = "bruhaOS answered in a form this app does not under
 const MSG_FILE_CHANGED: &str = "A file changed on disk while it was uploading";
 const MSG_DEADLINE: &str = "Gave up after 6 hours of trying — use Retry upload";
 const MSG_NO_END: &str = "The recording was never finished (recording.json has no end time)";
+/// What the Library shows while a transcript waits for a recording upload that failed.
+pub const MSG_TRANSCRIPT_WAITING: &str = "Transcript uploads after the recording upload succeeds.";
 pub const MSG_TRANSCRIPT_RECORDING_GONE: &str =
     "The recording was deleted on bruhaOS — its transcript is not uploaded";
 pub const MSG_NOT_ON_SERVER: &str =
