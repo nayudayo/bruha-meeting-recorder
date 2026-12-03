@@ -17,7 +17,7 @@ use recorder_core::manifest::{
 use recorder_core::encoder::{EncoderOpts, PartRoller};
 use recorder_core::naming::TrackKind;
 use recorder_core::upload::{
-    ERR_DAILY_LIMIT, ERR_FILE_MISSING, ERR_KEY_REJECTED, ItemState, MissingFile, RunOutcome,
+    AudioSet, ERR_DAILY_LIMIT, ERR_FILE_MISSING, ERR_KEY_REJECTED, ItemState, MissingFile, RunOutcome,
     Timeouts, UploadEvent, UploadProgress, UploadQueue, WorkerSettings, create_body,
     files_on_disk, http_client, run_once, run_once_observed,
 };
@@ -905,6 +905,55 @@ fn upload_a_retry_after_a_failed_try_reuses_the_finished_mix() {
     assert!(second_events.is_empty(), "the second try did not mix again: {second_events:?}");
     assert_eq!(fs::read(&marker).unwrap(), marker_body);
     assert_eq!(rig.create_kinds(), vec!["mixed", "manifest"]);
+    assert_eq!(rig.queue.items()[0].audio_set, Some(AudioSet::Mixed));
+}
+
+#[test]
+fn upload_keeps_the_set_its_first_create_listed_even_when_a_later_mix_would_work() {
+    // The fake track bytes are not audio, so the first mix fails and the two tracks are listed.
+    let mut rig = rig(false);
+    rig.server.on("POST /api/recordings", vec![reply(503, "{}")]);
+    let now = SystemTime::now();
+    let (first, first_events) = rig.run_observed(now);
+    assert!(matches!(first, RunOutcome::Failed(..)), "{first:?}");
+    assert!(first_events.iter().any(|e| matches!(e, UploadEvent::MixFailed { .. })), "{first_events:?}");
+    assert_eq!(rig.create_kinds(), vec!["mic", "meeting", "manifest"]);
+    assert_eq!(rig.queue.items()[0].audio_set, Some(AudioSet::Tracks));
+
+    // The recorder restarts (the queue is read from its file) and the tracks are now good audio,
+    // so a fresh choice would mix. The set the server already heard about stays.
+    with_real_audio(&rig.rec);
+    rig.queue = UploadQueue::load(&rig.queue_path).unwrap();
+    assert_eq!(rig.queue.items()[0].audio_set, Some(AudioSet::Tracks), "saved before the create");
+    let created = rig.server.created(&THREE, 1);
+    rig.server.on("POST /api/recordings", vec![created]);
+    rig.ok_tail(&[1, 2, 3]);
+    let ItemState::Failed { next_at: Some(at), .. } = rig.state() else { panic!("no retry time") };
+    let (second, second_events) = rig.run_observed(at);
+    assert!(matches!(second, RunOutcome::Uploaded(_)), "{second:?}");
+    assert!(second_events.is_empty(), "no new mix: {second_events:?}");
+    let creates: Vec<serde_json::Value> = rig
+        .server
+        .seen()
+        .into_iter()
+        .filter(|s| s.route == "/api/recordings")
+        .map(|s| serde_json::from_slice(&s.body).unwrap())
+        .collect();
+    assert_eq!(creates.len(), 2);
+    assert_eq!(creates[0]["files"].as_array().unwrap().len(), creates[1]["files"].as_array().unwrap().len());
+    assert!(creates[1]["files"].as_array().unwrap().iter().all(|f| f["kind"] != "mixed"));
+    assert!(!rig.rec.dir.join(format!("{BASE} - recording.ogg")).exists(), "nothing was mixed");
+}
+
+#[test]
+fn upload_a_queue_file_from_before_audio_sets_still_reads_and_chooses_freshly() {
+    let rig = rig(false);
+    rig.queue.save().unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&rig.queue_path).unwrap()).unwrap();
+    json["items"][0].as_object_mut().unwrap().remove("audio_set");
+    fs::write(&rig.queue_path, serde_json::to_vec(&json).unwrap()).unwrap();
+    let loaded = UploadQueue::load(&rig.queue_path).expect("an old queue file still reads");
+    assert_eq!(loaded.items()[0].audio_set, None);
 }
 
 #[test]

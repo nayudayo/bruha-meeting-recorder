@@ -480,6 +480,20 @@ pub struct QueueItem {
     /// The kind of the file in flight when the last try failed, for the give-up log line.
     #[serde(default)]
     pub failed_file: Option<String>,
+    /// The audio set the first `create` for this recording listed. Once set it never changes: a
+    /// repeated `create` with another set would add the new files beside the old ones on the
+    /// server. Empty in a queue file from before this field, and until the first try.
+    #[serde(default)]
+    pub audio_set: Option<AudioSet>,
+}
+
+/// Which audio goes to the server for one recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioSet {
+    /// The mixed file.
+    Mixed,
+    /// The mic and meeting tracks.
+    Tracks,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -538,6 +552,7 @@ impl UploadQueue {
             state: ItemState::Queued,
             started_at: None,
             failed_file: None,
+            audio_set: None,
         });
     }
 
@@ -553,6 +568,10 @@ impl UploadQueue {
 
     pub fn set_failed_file(&mut self, id: Uuid, kind: Option<&str>) {
         self.with_item(id, |i| i.failed_file = kind.map(str::to_string));
+    }
+
+    pub fn set_audio_set(&mut self, id: Uuid, set: AudioSet) {
+        self.with_item(id, |i| i.audio_set = Some(set));
     }
 
     /// True while any recording still needs an upload or a decision (anything not done or dropped).
@@ -1102,7 +1121,16 @@ fn upload_one(
         return fail(queue, id, started_with, MSG_NO_END, None, None);
     }
     let dir = item.manifest_path.parent().unwrap_or_else(|| Path::new("."));
-    let manifest = prepare_audio(&item.manifest_path, manifest, id, &real_mixer, events);
+    // Once a create has listed a set, that set is fixed for this recording (see `QueueItem`).
+    let manifest = match item.audio_set {
+        Some(AudioSet::Tracks) => RecordingManifest { mixed: Vec::new(), ..manifest },
+        _ => prepare_audio(&item.manifest_path, manifest, id, &real_mixer, events),
+    };
+    let chosen = if manifest.mixed.is_empty() { AudioSet::Tracks } else { AudioSet::Mixed };
+    if item.audio_set == Some(AudioSet::Mixed) && chosen == AudioSet::Tracks {
+        let reason = "The mixed file could not be made again — use Retry upload";
+        return fail(queue, id, permanent_attempts(started_with), reason, None, None);
+    }
     let files = match files_on_disk(dir, &manifest) {
         Ok(files) => files,
         Err(missing) => {
@@ -1120,6 +1148,12 @@ fn upload_one(
         return fail(queue, id, started_with, MSG_DEADLINE, None, None);
     }
     queue.set_started_at(id, Some(began));
+    if item.audio_set.is_none() {
+        // Written before the first create, so a restart cannot choose again. A save that fails
+        // is reported when the try ends (`settle` saves again).
+        queue.set_audio_set(id, chosen);
+        let _ = queue.save();
+    }
     loop {
         queue.mark(id, ItemState::Uploading);
         let mut at = None;
