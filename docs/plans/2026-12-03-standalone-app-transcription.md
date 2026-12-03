@@ -1,0 +1,337 @@
+---
+plan_type: full
+---
+
+# Standalone app window, local Taglish transcription, live transcript, Chrome Web Store package (#1188)
+
+**Request (hub dispatch 2026-12-03, Nayu verbatim):** "make it so that it won't be just the taskbar menu. it will be a really standalone application where you can see the meeting files (and make it so that the personal's also contain that mixed one) and then they will be able to transcribe it in their computer, they just need to download the specific engine for it that will be able to transcribe taglish perfectly. i think its a whisper model? ... they will be able to start the record on that app itself. so there will be support for mac, windows, and linux and then make it so that we will be having a live transcription of the current call directly but i think that needs a different local model itself etc just present the user possible engines/models to install etc that are free and used locally in their computer. have it plan but have the plan be executed all tier 1 for the extension we are going to be publishing that to chrome web store"
+
+**Settled by Nayu (interaction model, via hub):**
+- Entry point: a standalone app window. The tray stays as a second way in.
+- Recording starts from the app.
+- The library lists this computer's meeting folders and always includes the mixed file.
+- Transcription runs locally, both for finished files and live.
+- The user picks a free local engine and model, and the app downloads it. Nothing installs silently.
+- The extension is packaged for the Chrome Web Store. Publishing it is Nayu's step.
+- Execution: no PLAN gate and no bob review. Each task gets isolated spec and code review.
+- Fork B (2026-12-03): finished-file transcripts also upload to bruhaOS. This needs migration 0035 (`transcript` kind), an append endpoint with the same recorder-key auth and owner check, and a client queue change. Each transcript also saves locally. The hub applies 0035 to prod before the deploy.
+
+**Files Touched:**
+- Recorder repo:
+  - `crates/recorder-core/src/{library.rs (new), lib.rs, upload.rs, manifest.rs, naming.rs}`
+  - `crates/transcribe/` (new crate)
+  - `crates/capture/src/*` (live tap, only if needed)
+  - `crates/recorder-cli/src/main.rs`
+  - `app/src-tauri/src/{engine.rs, uploader.rs, lib.rs, tray.rs, settings.rs, models.rs (new), transcriber.rs (new), live.rs (new), library.rs (new)}`
+  - `app/src-tauri/{tauri.conf.json, capabilities/*.json, Cargo.toml}`
+  - `app/{index.html, main.html (new)}`, `app/src/*` (new views)
+  - `extension/{manifest.json, package.json, vite.config.ts}`
+  - `scripts/{build-store-extension.mjs (new), build-host.mjs}`
+  - `crates/native-host/src/install.rs`
+  - `store/` (new: listing text, privacy policy, justifications, assets)
+  - `e2e/*`, `.github/workflows/build.yml`, `docker/linux-build.Dockerfile`, `README.md`, `DESIGN.md`, this plan
+- bruhaOS repo (worktree `/Users/nayu/code/bruhaOS/.claude/worktrees/1188-transcripts`, branch `feat/1188-recording-transcripts` off main @ be68c33):
+  - `web/db/{migrations,rollback,verify}/0035_*`
+  - `web/src/shared/domain/recordings.ts`
+  - `web/src/shared/db/recordings.ts`
+  - `web/src/app/(crm)/os/api/recordings/[id]/files/route.ts` (new)
+  - `web/src/app/(crm)/os/(app)/recordings/*`
+  - `web/test-pg/recordings.pg.test.ts`
+  - `web/playwright/recordingsSeed.mjs`
+  - `web/DESIGN.md`
+  - their tests
+
+**Intent / Optimizing-for:**
+- Outcome: staff open one app to record, browse their meetings, and get a usable Taglish transcript, while the call runs and afterwards. Nothing leaves the computer except the recording upload and its transcript.
+- Optimizing for: working end to end on all three OSes with free local models, plus honest speed and quality labels. That beats extra engines or features.
+- Boundaries:
+  - No paid or cloud engines.
+  - No silent installs.
+  - No prod writes.
+  - No bruhaOS main commits.
+  - No new host toolchains on PC3; Linux builds and tests run in Docker.
+
+**Bedrock constraint & framing verdict:** staff need searchable meeting text in Taglish without sending audio to a third party. The request targets exactly that (Direct).
+
+**Symptom vs. Generator:** N/A, not a bug fix.
+
+**Reproduction grounding:** N/A, not a bug fix.
+
+**Review note:** no bob round and no PLAN gate (hub-settled). Every task gets isolated spec and code review. UI tasks keep their screenshots as the preview.
+
+## Outcome Contract
+
+- **OBSERVABLE:** the app opens a window with four views:
+  - **Library:** every meeting on this computer, with the mixed audio playable and its transcript status.
+  - **Record:** start, pause and stop, plus an optional live transcript.
+  - **Engines:** the model list with size, speed, quality and license, plus Download and Delete.
+  - **Transcript view:** text with times and speaker names.
+
+  Transcribe writes `<base> - transcript.txt/.vtt/.json` beside the recording and uploads the VTT to bruhaOS, where it shows under More. The Chrome Web Store zip and its listing assets sit in `store/`.
+- **DOES NOT:**
+  - Re-transcribe old recordings on its own; the user starts each one.
+  - Ship model files in the installer.
+  - Translate.
+  - Publish the extension.
+  - Use paid or cloud services.
+- **EXISTING vs GOING-FORWARD:**
+  - Existing local recordings appear in the Library and can be transcribed on demand.
+  - An existing recording with no mixed file gets one when the user opens it or transcribes it; recordings are not mixed on scan.
+  - Transcripts reach bruhaOS only for recordings already uploaded by this app (needs the server recording id).
+- **TAKES EFFECT WHEN:**
+  - The hub applies 0035 to prod, then deploys the bruhaOS branch.
+  - Staff install the new builds.
+  - Each user downloads a model.
+  - Nayu publishes the extension and gives back the store item ID, then a rebuild adds that ID to the native host's `allowed_origins`.
+- **VERIFIED:**
+  - Unit tests.
+  - A Docker run that transcribes a real Tagalog/English clip with a real small model.
+  - The local e2e with a transcript append.
+  - Green CI on 3 OSes.
+  - Rendered UI screenshots.
+  - UNVERIFIED-LIVE: Metal speed on a real Mac, a real Meet call with live transcript, Windows and macOS runtime of the window.
+
+## Engine and model shortlist (from research 2026-12-03)
+
+Engine: **whisper.cpp via `whisper-rs` 0.16** (Unlicense crate, MIT whisper.cpp). GPU builds:
+- macOS Apple Silicon: `metal`.
+- Intel Mac: CPU.
+- Windows and Linux: CPU in v1. Vulkan/CUDA would be a later opt-in build.
+
+Excluded engines:
+- Vosk: its Tagalog model is CC-BY-NC-SA.
+- sherpa-onnx streaming: no Tagalog model.
+- faster-whisper: needs Python.
+
+Models are downloaded from `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-<name>.bin` and pinned by SHA256 (the HF LFS oid). All model weights are MIT.
+
+| Catalogue id | Use | Size | Tagalog WER (FLEURS) | Default |
+|---|---|---|---|---|
+| `large-v3-turbo-q8_0` | Finished files | 874 MB | 11.1 (fp16) | default for files |
+| `large-v3` | Finished files, best | 3.10 GB (≈3.9 GB RAM) | 10.6 | — |
+| `medium-q5_0` | Low-RAM files | 539 MB | 16.5 | — |
+| `large-v3-turbo-q5_0` | Live on Apple Silicon / GPU | 574 MB | ~11 (unquantized figure) | default for live with Metal |
+| `small-q8_0` | Live on CPU-only | 264 MB | 25.6 | default for live on CPU |
+| `silero-v6.2.0` (VAD) | Required by every model | 885 KB | — | downloads with the first model, after the user says yes |
+
+Speed labels show measured real-time factors only. Until a Mac and Windows measurement exists, the UI says "speed: measured on first use". On first use, the app times the transcription and stores the measured real-time factor per model on this computer. It never shows an invented number.
+
+## Locked Decisions
+
+1. Mixing always runs after Stop, whether or not upload is on, so the personal folder always has `<base> - recording.ogg`. The uploader reuses the finished mix (`mix::complete_parts`). The one-mix-per-folder lock (`.mix.lock`) is shared.
+2. Transcript outputs sit beside the recording and are written atomically:
+   - `<base> - transcript.txt`: lines of `[hh:mm:ss] Speaker: text`, speaker taken from the D13 speakers sidecar by time overlap, otherwise no name.
+   - `<base> - transcript.vtt`.
+   - `<base> - transcript.json`: segments, model id, language `tl`, created_at, measured RTF.
+   - `<base> - live transcript.vtt`: the live draft, local only.
+3. Transcription runs in one worker at a time, with a queue, progress and cancel. Language is forced to `tl` (Whisper's Tagalog code handles Taglish best per prior art). Silero VAD is on. An optional prompt carries speaker names from the sidecar to bias spellings.
+4. Downloads:
+   - Only the catalogue above, over HTTPS to `huggingface.co`. Redirects are allowed only to https hosts ending in `.hf.co` or `huggingface.co`.
+   - Streamed to `<app_data_dir>/models/<id>.bin.part`, resumable with Range, SHA256-checked before rename.
+   - Free disk is checked before start. Cancel and Delete are available.
+   - Nothing downloads without a click.
+5. Live transcription is opt-in per recording (a toggle in Record, default Off):
+   - The meeting and mic PCM are mixed, resampled to 16 kHz and VAD-gated into chunks of up to 15 s, then run with the live model.
+   - If the worker falls more than 30 s behind, it drops the backlog and shows "Live transcript is behind; the full transcript after Stop will be complete."
+   - Live text is a draft. Finishing a recording offers "Transcribe now" with the file model.
+6. Upload: the transcript VTT uploads as file kind `transcript` (content type `text/vtt`, already in the bucket allowlist, so the bucket config does not change).
+   - The recording's server id is saved in `recording.json` or the upload queue when the first create succeeds.
+   - The transcript then goes through the append endpoint once the recording is ready.
+   - A re-transcribe replaces the server transcript (same kind, part 1).
+   - "Upload after recording" Off also skips transcript upload.
+7. Append endpoint `POST /os/api/recordings/{id}/files`:
+   - Recorder key auth. Only the recording's owner may append.
+   - Kinds allowed: `transcript` only.
+   - The same size cap, MIME check and daily budget as create.
+   - Returns signed upload targets. Confirm uses the existing confirm route.
+   - Replacing an existing ready transcript marks the old object for removal after the new one is confirmed.
+   - Tests cover signed-out, other-owner, wrong kind, too large, and missing recording.
+8. Window: one main window `main` (vanilla TS + vite like the existing windows, bruhaOS os look per D9 and DESIGN.md).
+   - Library is the default view.
+   - The tray gets "Open Bruha Recorder" and opens the window.
+   - Closing the window keeps the app in the tray while a recording runs; otherwise it closes the window only.
+   - Audio playback uses Tauri's asset protocol, scoped to the recordings root only.
+9. Chrome Web Store:
+   - A store build drops `key` from the manifest.
+   - The native host's `allowed_origins` lists the dev ID plus an optional store ID from a build-time setting (`BRUHA_STORE_EXTENSION_ID`, read by `build-host.mjs` and the install code). Empty means dev only.
+   - Nayu uploads a draft, reads the item ID, and the hub or spoke rebuilds with it.
+   - The listing text, privacy policy and permission justifications (`nativeMessaging`, `tabs`, host `meet.google.com`) live in `store/`.
+10. No new host toolchains on PC3. whisper-rs builds in the Docker image (add clang/libclang to the image only if bindgen needs it) and in CI on all three OSes.
+
+## Status
+
+| # | Task | Status | Commit | Date |
+|---|------|--------|--------|------|
+| 1 | Always mix after Stop; local library index | pending | — | — |
+| 2 | Transcription crate (whisper-rs) and CLI | pending | — | — |
+| 3 | Model catalogue and downloader | pending | — | — |
+| 4 | Live transcription pipeline | pending | — | — |
+| 5 | bruhaOS: migration 0035, transcript kind, append endpoint | pending | — | — |
+| 6 | Client: transcript upload via append | pending | — | — |
+| 7 | App window: Library, Record, Engines, Transcript, Live views | pending | — | — |
+| 8 | Security Audit: downloader, asset scope, IPC, append endpoint | pending | — | — |
+| 9 | Chrome Web Store package and listing | pending | — | — |
+| 10 | e2e, docs, CI installers, screenshots | pending | — | — |
+
+## Task 1: Always mix after Stop; local library index
+**Repo:** recorder.
+**Files:**
+- `crates/recorder-core/src/library.rs` (new, plus `lib.rs`)
+- `app/src-tauri/src/engine.rs`, `uploader.rs` (mix trigger)
+- `app/src-tauri/src/library.rs` (new commands)
+- tests
+**Produces:**
+- `library::scan(root: &Path) -> Vec<LibraryEntry>`. `LibraryEntry { folder, base, title, started_at, duration_ms, source, mixed: Option<Vec<PathBuf>>, tracks, speakers: bool, transcript: TranscriptState, live_transcript: bool, upload: UploadState }`.
+- The scan reads `recording.json`, `mix::complete_parts`, transcript files and the upload queue. It never mixes or writes.
+- A post-Stop step that mixes under the folder lock, whether or not upload is on.
+- A command `ensure_mixed(folder)` for older recordings, run when the user plays or transcribes one.
+- Tauri commands `library_list` and `library_reveal(folder)` (opens in Finder/Explorer).
+**Tests:**
+- Scan over fixture folders: complete, interrupted, no mix, mix with no marker, transcript present.
+- Upload Off still produces a mix after Stop.
+- The uploader reuses the post-Stop mix (no second mix).
+
+## Task 2: Transcription crate and CLI
+**Repo:** recorder.
+**Files:**
+- `crates/transcribe/` (new: `lib.rs`, `decode.rs`, `vad.rs`, `writers.rs`, `speakers.rs`)
+- `Cargo.toml` workspace
+- `crates/recorder-cli/src/main.rs` (`transcribe` subcommand)
+- `docker/linux-build.Dockerfile` (only if libclang is needed)
+- `.github/workflows/build.yml` (test features)
+**Produces:**
+- `transcribe::transcribe_file(audio_parts: &[PathBuf], speakers: Option<&Path>, model: &Path, vad: &Path, opts: &TranscribeOpts, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Result<Transcript, TranscribeError>`.
+- `Transcript { segments: Vec<Segment{start_ms,end_ms,text,speaker:Option<String>}>, model_id, language, rtf }`.
+- `transcribe::write_outputs(dir, base, &Transcript) -> Result<Outputs>`, atomic.
+- `TranscribeOpts { language: "tl", threads, use_gpu, initial_prompt: Option<String> }`.
+- Decoding reuses recorder-core's Ogg/Opus decoder (the `mix.rs` decode path), resampled 48 kHz → 16 kHz.
+- whisper-rs 0.16, with the `metal` feature on macOS targets only.
+**Tests:**
+- Decode and resample length.
+- Speaker overlap merge.
+- Writers (VTT format validity, TXT lines, JSON schema).
+- Cancel stops within one segment.
+- An `#[ignore]` integration test, run in Docker with `ggml-small-q8_0.bin` and silero downloaded to `tmp/` at test time (env `BRUHA_TEST_MODEL_DIR`). It transcribes a short spoken clip and asserts non-empty text and monotonic times. Use a public-domain or self-made clip; never use real meeting audio.
+- CI builds the crate on all three OSes.
+
+## Task 3: Model catalogue and downloader
+**Repo:** recorder.
+**Files:** `app/src-tauri/src/models.rs` (new), `app/src-tauri/src/lib.rs` (commands), `Cargo.toml` (only an already-used HTTP client, i.e. reqwest rustls, plus sha2), tests.
+**Produces:**
+- A static catalogue. Each entry has: id, label, use, url, sha256 (full value, fetched from the HF API at task time and pinned), size bytes, license, Tagalog WER and its source, and `needs: [silero]`.
+- Commands: `models_list` (catalogue + installed + measured RTF), `model_download(id)` (with progress events), `model_cancel(id)`, `model_delete(id)`, `model_set_default(use, id)`.
+- Storage: `<app_data_dir>/models/`.
+- The rules in Locked Decision 4: host allowlist on every redirect hop, Range resume, SHA256 verify then rename, free-space check.
+**Tests (against a local fake server):**
+- Resume after a cut.
+- A SHA mismatch deletes the part file and errors.
+- A redirect to a host outside the allowlist is refused.
+- Cancel.
+- Delete.
+- The free-space refusal.
+
+## Task 4: Live transcription pipeline
+**Repo:** recorder.
+**Files:**
+- `app/src-tauri/src/live.rs` (new)
+- `engine.rs` (tap and toggle)
+- `crates/transcribe/src/stream.rs` (VAD chunker)
+- `crates/capture` (only if a PCM tap point is missing)
+- tests
+**Produces:**
+- `transcribe::stream::Chunker`: feeds 16 kHz f32 and yields speech chunks of up to 15 s, using whisper-rs VAD or energy fallback if VAD streaming is unavailable in whisper-rs 0.16. Say which in the return.
+- A live worker thread with a bounded queue. Events `live_segment{start_ms,end_ms,text}` and `live_status{behind_ms}`.
+- On Stop, the live text is written to `<base> - live transcript.vtt`.
+- The toggle lives in settings (`live_transcript: bool`, default false) plus a per-recording override from the Record view.
+- The rules in Locked Decision 5.
+**Tests:**
+- The chunker on synthetic speech/silence.
+- The backlog drop at 30 s.
+- The live VTT is written on Stop.
+- Recording stays unaffected when the live worker errors: the recording continues and a notice shows.
+
+## Task 5: bruhaOS: migration 0035, transcript kind, append endpoint
+**Repo:** bruhaOS worktree `1188-transcripts` (off main be68c33). Local only, never pushed.
+**Files:** the bruhaOS files listed under Files Touched.
+**Produces:**
+- Migration 0035 adds `'transcript'` to `recording_files_kind_values`, with rollback and verify like 0034.
+- The domain kind `transcript`: `text/vtt`, `.vtt` download extension, label "Transcript".
+- The append route, per Locked Decision 7.
+- The row shows "Transcript" in More, above the names files.
+- The seed gets one row with a transcript.
+- Apply 0035 to the shared local DB only. Confirm host and DB first.
+**Tests:**
+- Unit tests for the route: signed-out 401, other-owner 403/404 (match house pattern), wrong kind 400, too large 400/413, missing recording 404, success returns targets.
+- Replace flow.
+- pg test that the CHECK accepts `transcript`.
+- Row items.
+- Visual review screenshots of a row with a transcript.
+
+## Task 6: Client: transcript upload via append
+**Repo:** recorder.
+**Preconditions:** Tasks 2 and 5 passed.
+**Files:** `crates/recorder-core/src/upload.rs`, `manifest.rs` (server id), `app/src-tauri/src/uploader.rs`, `app/src-tauri/src/transcriber.rs` (new: queue + worker that calls Task 2 and then enqueues the upload), tests, README.
+**Produces:**
+- The server recording id is saved after the first create succeeds. Older recordings without an id skip transcript upload and show "Transcript saved on this computer" in the Library.
+- An `Append` queue item that runs append → PUT → confirm, with the same retry and backoff rules.
+- A re-transcribe re-uploads and replaces.
+**Tests:**
+- Fake-server append success.
+- Retry.
+- Signed-out and other-owner errors map to clear messages.
+- A missing server id skips with a reason.
+- Upload Off skips.
+
+## Task 7: App window: Library, Record, Engines, Transcript, Live
+**Repo:** recorder.
+**ui_task:** yes. Load `frontend-design`, the recorder `DESIGN.md` and `ui-visual-review`.
+**Files:**
+- `app/main.html` (new), `app/src/{main.ts, views/*.ts}` (new), `app/src/api.ts` (commands + dev mock for every new command), `app/src/styles.css`
+- `app/src-tauri/src/{lib.rs, tray.rs}`, `tauri.conf.json` (main window, asset protocol scope = recordings root), `capabilities/main.json`
+- `DESIGN.md`
+**Produces:**
+- **Library:** list, search box, per-row play/pause of the mixed file, transcript status, Transcribe button, Open folder.
+- **Transcript view:** segments with times and speakers, Copy, Open file.
+- **Record:** Start/Pause/Stop, title, elapsed, live toggle, live transcript panel.
+- **Engines:** catalogue cards with size, use, license, Tagalog WER, measured speed; Download with progress, Cancel, Delete, Set default.
+- **Settings:** the existing settings embedded as a view or linked.
+- Empty and error states for every view.
+- Keyboard focus order.
+- The tray "Open Bruha Recorder" item.
+**Verification:**
+- Visual review at 1100×720 and 800×600, light and dark if the app supports it, using the dev mock.
+- Functional checks: start/stop, download progress and cancel, transcribe progress.
+- Keep the screenshots for the DONE.
+
+## Task 8: Security Audit (`task_type: security-audit`)
+**Scope:**
+- The downloader (TLS, redirects, path, SHA).
+- Asset-protocol scope.
+- New Tauri commands (path traversal in `library_reveal`/`ensure_mixed`/transcribe: the folder must sit under the recordings root).
+- Model files as untrusted input to whisper.cpp (only pinned SHA files load).
+- Live worker resource limits.
+- The bruhaOS append endpoint (auth, owner, budget, replace race).
+- Store zip contents (no key, no secrets).
+
+Fix MEDIUM and above through an sdd fix task, as before.
+
+## Task 9: Chrome Web Store package and listing
+**Repo:** recorder.
+**Files:**
+- `scripts/build-store-extension.mjs` (new): builds `extension/dist`, writes the manifest without `key`, zips to `store/bruha-recorder-extension-<version>.zip`.
+- `crates/native-host/src/install.rs` and `scripts/build-host.mjs`: `allowed_origins` = dev ID + optional `BRUHA_STORE_EXTENSION_ID`.
+- `store/`: `listing.md` (name, summary ≤132 chars, description), `privacy-policy.md`, `permissions.md` (single purpose, one justification each for nativeMessaging, tabs and the meet.google.com host access; no remote code; data use), `assets/` (icon 128, screenshots 1280×800 ×3 rendered from Meet fixtures plus the app window, small promo tile 440×280).
+- `README.md` "Publish to Chrome Web Store" steps for Nayu.
+**Tests:**
+- The store manifest has no `key` and keeps the permissions.
+- `allowed_origins` contains both IDs when set and only the dev ID when unset.
+- The zip contains only `dist` files.
+
+## Task 10: e2e, docs, CI installers, screenshots
+**Repo:** recorder (bruhaOS worktree only as the dev server, from `1188-transcripts`).
+**Steps:**
+1. Extend `e2e/recordings-flow.mjs`: after the mixed upload, append a transcript VTT, confirm it shows under More, download it, and check the signed-out and other-owner append cases. Point every run at the local server explicitly.
+2. Run the Docker transcription integration test with small-q8_0 on a self-made clip.
+3. Update README (Engines, Transcription, Live, Store, operator steps) and DESIGN.md.
+4. Push. CI must be green on 6 jobs, with installers for 3 OSes plus `chrome-extension` and a new `chrome-web-store` artifact (the store zip and assets).
+5. Collect the app-window screenshots from Task 7 for the DONE.
