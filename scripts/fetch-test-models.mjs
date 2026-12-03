@@ -70,7 +70,9 @@ async function ensure(folder, file) {
     await download(file.url, part);
     const got = await sha256Of(part);
     if (got !== file.sha256) {
-      throw new Error(`${file.name}: sha256 ${got} does not match the pinned ${file.sha256}`);
+      throw new Error(
+        `${file.name}: sha256 ${got} does not match the pinned ${file.sha256}`,
+      );
     }
     await rename(part, target);
   } catch (error) {

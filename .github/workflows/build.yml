@@ -45,11 +45,32 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libpulse-dev libasound2-dev pkg-config cmake ffmpeg clang libclang-dev
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev \
+            libpulse-dev libasound2-dev pkg-config cmake ffmpeg clang libclang-dev
 
       - uses: Swatinem/rust-cache@v2
         with:
           key: ggml-portable
+
+      # The app crate (bruha-recorder) is built and tested here as well. Compiling it needs what a
+      # Tauri build needs: the built frontend (app/dist, read by tauri::generate_context!) and the
+      # native host sidecar for this OS (bundle.externalBin).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install pnpm
+        run: npm install --global pnpm@10
+
+      - name: Install JavaScript dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build the app frontend and the native host
+        shell: bash
+        run: |
+          pnpm --filter app build
+          node scripts/build-host.mjs
 
       # The capture features turn on the real backend for each OS: PulseAudio on Linux, the Core
       # Audio process tap on macOS, WASAPI loopback on Windows. No runner has an audio device, so
@@ -64,8 +85,10 @@ jobs:
         shell: bash
         run: echo 'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> "$GITHUB_ENV"
 
-      - name: Test recorder-core, capture, transcribe and the CLI
-        run: cargo test -p recorder-core -p capture -p native-host -p transcribe -p recorder-cli --features capture/mic,capture/system
+      # `bruha-recorder` is the app crate: its tests cover the window, tray, transcriber and live
+      # modules.
+      - name: Test recorder-core, capture, transcribe, the CLI and the app
+        run: cargo test -p recorder-core -p capture -p native-host -p transcribe -p recorder-cli -p bruha-recorder --features capture/mic,capture/system
 
       # The advisory database is the same on every OS and the lockfile covers all of them, so one
       # leg audits. Warnings fail the job so a new "unmaintained" advisory is seen; the known ones
@@ -129,10 +152,17 @@ jobs:
       - name: Install JavaScript dependencies
         run: pnpm install --frozen-lockfile
 
+      # BRUHA_STORE_EXTENSION_ID is the Chrome Web Store item ID, a repository variable (Settings,
+      # Secrets and variables, Variables). Empty or unset means the host trusts the dev extension
+      # only. It is compiled in, so it reaches both the host and the app (which registers the host).
       - name: Build the native host
+        env:
+          BRUHA_STORE_EXTENSION_ID: ${{ vars.BRUHA_STORE_EXTENSION_ID }}
         run: node scripts/build-host.mjs --target ${{ matrix.target }}
 
       - name: Build the installers
+        env:
+          BRUHA_STORE_EXTENSION_ID: ${{ vars.BRUHA_STORE_EXTENSION_ID }}
         run: pnpm --filter app tauri build --target ${{ matrix.target }}
 
       - name: List the bundles
@@ -165,3 +195,18 @@ jobs:
           name: chrome-extension
           if-no-files-found: error
           path: extension/dist
+
+      # The Chrome Web Store package: the zip is git-ignored, so CI builds it. The script rebuilds
+      # extension/dist, checks it and writes store/bruha-recorder-extension-<version>.zip.
+      - name: Build the Chrome Web Store package
+        if: runner.os == 'Linux'
+        run: node scripts/build-store-extension.mjs
+
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: chrome-web-store
+          if-no-files-found: error
+          path: |
+            store/*.zip
+            store/assets/
