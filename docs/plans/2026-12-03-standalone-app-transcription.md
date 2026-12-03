@@ -177,6 +177,7 @@ Speed labels show measured real-time factors only. Until a Mac and Windows measu
 | 8 | Security Audit: downloader, asset scope, IPC, append endpoint | pending | — | — |
 | 9 | Chrome Web Store package and listing | pending | — | — |
 | 10 | e2e, docs, CI installers, screenshots | pending | — | — |
+| 11 | Mic failure and mic-switch recovery (added 2026-12-03; runs after Task 3, before Task 4) | pending | — | — |
 
 ## Task 1: Always mix after Stop; local library index
 **Repo:** recorder.
@@ -340,3 +341,37 @@ Fix MEDIUM and above through an sdd fix task, as before.
 3. Update README (Engines, Transcription, Live, Store, operator steps) and DESIGN.md.
 4. Push. CI must be green on 6 jobs, with installers for 3 OSes plus `chrome-extension` and a new `chrome-web-store` artifact (the store zip and assets).
 5. Collect the app-window screenshots from Task 7 for the DONE.
+
+## Task 11: Mic failure and mic-switch recovery
+
+**Added:** 2026-12-03 by hub dispatch. Nayu, verbatim: "add an error management for this in the meeting recorder: if i change mics/the current mic is failing, it should properly fix the shit when the mic returns from my side because the json says taht the shit failed because of the mic failing".
+**Repo:** recorder. Runs after Task 3 and before Task 4, because both touch the capture and engine path.
+**Files:**
+- `crates/capture/src/*`: the mic source, the per-OS device-change handling, `align.rs`.
+- `crates/recorder-core/src/{manifest.rs, state.rs}`.
+- `app/src-tauri/src/{engine.rs, tray.rs, recovery.rs}`.
+- `crates/recorder-cli/src/*`: only if it shares the failing path.
+- `README.md`, `DESIGN.md`.
+- Tests.
+
+**Behaviour:**
+1. **Find the cause first.** Locate the code that marks a whole recording failed or interrupted when the mic stream errors, or when the device disappears or changes. Quote the warning or status text it writes into `recording.json`.
+2. **A mic error never fails the recording.** The meeting track keeps recording. The mic source:
+   - re-opens with backoff, either on the same device when it returns or on the current default input;
+   - fills the gap with silence through the aligner, so both tracks stay on one clock and the mix stays aligned.
+3. **Manifest.** `recording.json` records each mic gap as `{start_ms, end_ms, from_device, to_device, reason}`. It keeps status `Complete`, not failed. A gap still open at Stop closes at the stop time.
+4. **Notices.** Show one plain notice per gap, for example "Mic disconnected. Recording continues." and later "Mic back (<device>) at 12:04". The tray line shows the gap while it is open. Never show one notice per retry.
+5. **Device-change sources differ per OS:**
+   - macOS: the CoreAudio default-device / device-alive listeners.
+   - Windows: WASAPI `IMMNotificationClient` (default device changed, device removed).
+   - Linux: PulseAudio server/source events, or stream failure.
+   - Where a native listener is not practical, a stream-error-triggered reopen with periodic default-device polling is acceptable. Name which one each OS uses.
+6. **Recordings already marked failed by a mic error.** Check what such a folder holds: are the parts readable, and is the meeting track whole? If the files are usable, `ensure_mixed` and the upload path must accept them. Any status check that blocks them is relaxed for this reason only. The Library will show them as interrupted, with Transcribe and Upload available. Report what you found either way.
+
+**Tests:**
+- A simulated mic source that errors mid-stream, then returns. The recording completes, the gap is in the manifest, the mic track has silence for the gap, and the mixed length equals the meeting length.
+- A device change mid-stream reopens on the new default.
+- No mic back before Stop. The recording completes with an open gap closed at Stop.
+- Notice dedupe: one notice per gap.
+- An old manifest with a mic-failure status is accepted by mix and upload.
+- Per-OS listener code compiles in CI on all three OSes. Runtime device switching on real hardware is UNVERIFIED-LIVE (Nayu).
