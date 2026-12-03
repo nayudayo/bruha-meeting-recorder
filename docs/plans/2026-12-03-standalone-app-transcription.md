@@ -177,7 +177,7 @@ Speed labels show measured real-time factors only. Until a Mac and Windows measu
 | 8 | Security Audit: downloader, asset scope, IPC, append endpoint | pending | — | — |
 | 9 | Chrome Web Store package and listing | pending | — | — |
 | 10 | e2e, docs, CI installers, screenshots | pending | — | — |
-| 11 | Mic failure and mic-switch recovery (added 2026-12-03; runs after Task 3, before Task 4) | pending | — | — |
+| 11 | Mic failure and mic-switch recovery (added 2026-12-03; runs after Task 3, before Task 4) | done | 9f401a0 | 2026-12-04 |
 
 ## Task 1: Always mix after Stop; local library index
 **Repo:** recorder.
