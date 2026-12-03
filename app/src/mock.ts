@@ -1,7 +1,7 @@
 // The dev stand-in for the app, used when the main window runs in a plain browser (the Vite dev
 // server, for visual review). It answers every command the window calls and sends every event the
-// window listens to, with the same error sentences the app gives. Nothing here ships in the app: it
-// is only loaded outside Tauri.
+// window listens to, with the same error sentences the app gives. Nothing here ships in the app: api.ts
+// imports it only behind `import.meta.env.DEV`, so a production build drops it.
 //
 // Page options (query string):
 //   ?mock=list|empty|error   what the library holds (default list)

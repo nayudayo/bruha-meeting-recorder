@@ -188,8 +188,10 @@ pub(crate) fn record_stop(app: AppHandle, shared: State<'_, SharedState>, tray: 
 }
 
 /// The Settings window, from the main window's sidebar.
+/// `async` on purpose: this builds a window, which a sync command (run on the main thread) can
+/// deadlock on Windows.
 #[tauri::command]
-pub(crate) fn window_open_settings(app: AppHandle) {
+pub(crate) async fn window_open_settings(app: AppHandle) {
     open_settings(&app);
 }
 

@@ -376,8 +376,10 @@ fn set_key(shared: State<'_, SharedState>, key: String) -> Result<(), String> {
     guard.uploads.send(Wake::KeyChanged).map_err(|e| e.to_string())
 }
 
+/// `async` on purpose: a sync command runs on the main thread, and building a window from there can
+/// deadlock on Windows. An async command runs on the async runtime, off the main thread.
 #[tauri::command]
-fn ack_consent(
+async fn ack_consent(
     app: AppHandle,
     shared: State<'_, SharedState>,
     tray: State<'_, TraySlot>,

@@ -402,8 +402,8 @@ export function mountRecord(ctx: Ctx): Mounted {
             : "Off",
       ),
     );
-    liveNotice.hidden = state.notice === null;
-    liveNotice.textContent = state.notice ?? "";
+    // The same Open Engines link as the switch's error, for the needs-a-model notice.
+    showError(liveNotice, state.notice, true);
 
     replaceChildren(
       liveLog,

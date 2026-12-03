@@ -723,6 +723,11 @@ h1:focus {
   font-size: var(--fs-fine);
 }
 
+/* The notice is a plain paragraph, not a flex line, so the link needs its own space. */
+.live-notice .link {
+  margin-left: 0.5em;
+}
+
 .live-log {
   display: grid;
   flex: 1;

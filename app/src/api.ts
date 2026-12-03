@@ -268,8 +268,12 @@ async function call<T>(
 ): Promise<T> {
   if (insideTauri) return invoke<T>(command, args);
   requireTauriOrDev();
-  const { mockInvoke } = await import("./mock");
-  return (await mockInvoke(command, args ?? {})) as T;
+  // The literal `import.meta.env.DEV` test lets the bundler drop the mock from a production build.
+  if (import.meta.env.DEV) {
+    const { mockInvoke } = await import("./mock");
+    return (await mockInvoke(command, args ?? {})) as T;
+  }
+  throw new Error("This window only works inside the Bruha Recorder app.");
 }
 
 export const libraryList = () => call<LibraryEntry[]>("library_list");
@@ -318,7 +322,7 @@ export function audioSrc(path: string): string {
 }
 
 let mockAudioSrc: (path: string) => string = () => "";
-if (!insideTauri) {
+if (!insideTauri && import.meta.env.DEV) {
   void import("./mock").then((m) => {
     mockAudioSrc = m.mockAudioSrc;
   });
@@ -334,6 +338,9 @@ export async function onEvent<T>(
 ): Promise<Stop> {
   if (insideTauri) return listen<T>(name, (event) => handler(event.payload));
   requireTauriOrDev();
-  const { mockListen } = await import("./mock");
-  return mockListen(name, handler as (payload: unknown) => void);
+  if (import.meta.env.DEV) {
+    const { mockListen } = await import("./mock");
+    return mockListen(name, handler as (payload: unknown) => void);
+  }
+  throw new Error("This window only works inside the Bruha Recorder app.");
 }

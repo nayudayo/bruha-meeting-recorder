@@ -394,7 +394,9 @@ export function mountEngines(_ctx: Ctx): Mounted {
         h(
           "span",
           { class: "hint" },
-          `${formatBytes(silero.size_bytes)} · ${silero.license} · downloads with your first model`,
+          silero.installed
+            ? `${formatBytes(silero.size_bytes)} · ${silero.license}`
+            : `${formatBytes(silero.size_bytes)} · ${silero.license} · downloads with your first model`,
         ),
       );
     } else {

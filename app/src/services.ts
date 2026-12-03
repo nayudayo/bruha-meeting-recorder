@@ -186,15 +186,12 @@ async function onRecordChange(
     s === "recording" || s === "paused" || s === "stopping";
   if (!busy(before) && busy(now)) {
     savedStore.set(null);
-    liveStore.update((s) => ({
-      ...s,
-      segments: [],
-      notice: null,
-      noticeKind: null,
-      behindMs: 0,
-    }));
+    // A start can itself raise a live notice (no model), and that notice may arrive before the
+    // window sees the state change, so only the text is cleared here; the notice is cleared on stop.
+    liveStore.update((s) => ({ ...s, segments: [], behindMs: 0 }));
   }
   if (busy(before) && now === "idle") {
+    liveStore.update((s) => ({ ...s, notice: null, noticeKind: null }));
     await refreshLive();
     bumpLibrary();
     const entries = await libraryList();

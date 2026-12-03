@@ -301,6 +301,7 @@ Speed labels show measured real-time factors only. Until a Mac and Windows measu
 - `app/main.html` (new), `app/src/{main.ts, views/*.ts}` (new), `app/src/api.ts` (commands + dev mock for every new command), `app/src/styles.css`
 - `app/src-tauri/src/{lib.rs, tray.rs}`, `tauri.conf.json` (main window, asset protocol scope = recordings root), `capabilities/main.json`
 - `DESIGN.md`
+- Amended 2026-12-04 (review round 1, accepted): also `app/src-tauri/src/window.rs` (new: the thin window commands), `app/src/{dom,format,player,sentences,services,store,mock}.ts` and `format.test.ts`, `sentences.test.ts` (new), `app/src/window.css` (window styles, instead of `styles.css`), `app/vite.config.ts`, `app/tsconfig.json`, the `test` script in `app/package.json`, `app/src-tauri/Cargo.toml` and `Cargo.lock` (`protocol-asset` feature).
 **Produces:**
 - **Library:** list, search box, per-row play/pause of the mixed file, transcript status, Transcribe button, Open folder.
 - **Transcript view:** segments with times and speakers, Copy, Open file.
