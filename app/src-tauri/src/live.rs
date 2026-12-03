@@ -210,15 +210,44 @@ struct Inner {
     wake: Condvar,
     segments: Mutex<Vec<Segment>>,
     events: Arc<dyn LiveEvents>,
+    /// Read by the model inside its compute loop: set, it stops at once.
     cancel: AtomicBool,
+    /// Set when `finish` gave up waiting: the recognizer ends and drops the model. The full
+    /// transcript after Stop covers what was left.
+    abandoned: AtomicBool,
     failure: Mutex<Option<String>>,
     dropped_ms: AtomicU64,
+    /// When, and at what lag, a plain `live_status` last went out.
+    last_lag: Mutex<Option<(Instant, u64)>>,
     dir: PathBuf,
     base: String,
     model_id: String,
 }
 
+/// A plain lag report goes out when the lag moved by this much, and at most this often.
+const LAG_REPORT_STEP_MS: u64 = 1_000;
+const LAG_REPORT_EVERY: Duration = Duration::from_secs(1);
+
 impl Inner {
+    /// Sends a `live_status` with no notice, but only when it says something new: the first one,
+    /// the lag reaching or leaving zero, or a move of a second or more (at most once a second).
+    /// Every tap message runs through here, which is about a hundred a second.
+    fn report_lag(&self, behind: u64) {
+        let mut last = self.last_lag.lock().unwrap_or_else(|e| e.into_inner());
+        let due = match *last {
+            None => true,
+            Some((at, was)) => {
+                (behind == 0) != (was == 0)
+                    || (at.elapsed() >= LAG_REPORT_EVERY && behind.abs_diff(was) >= LAG_REPORT_STEP_MS)
+            }
+        };
+        if due {
+            *last = Some((Instant::now(), behind));
+            drop(last);
+            self.events.status(&LiveStatus::lag(behind));
+        }
+    }
+
     fn backlog(&self) -> MutexGuard<'_, Backlog> {
         self.backlog.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -260,7 +289,7 @@ impl Inner {
             self.events.warn(&format!("live transcript behind by {behind} ms; dropped {dropped} ms of queued audio"));
             self.events.status(&LiveStatus::noticing(behind, LiveNotice::Behind));
         } else {
-            self.events.status(&LiveStatus::lag(behind));
+            self.report_lag(behind);
         }
     }
 
@@ -289,7 +318,7 @@ impl Inner {
             backlog.done();
             backlog.behind_ms()
         };
-        self.events.status(&LiveStatus::lag(behind));
+        self.report_lag(behind);
     }
 
     fn publish(&self, found: Vec<Segment>) {
@@ -362,8 +391,15 @@ fn run_recognizer(inner: &Inner, build: RecognizerBuilder) {
     };
     let mut errors = 0;
     while let Some(chunk) = inner.next_chunk() {
+        if inner.abandoned.load(Ordering::Relaxed) {
+            break;
+        }
         if let Some(model) = recognizer.as_mut().filter(|_| !inner.failed()) {
             let result = catch_unwind(AssertUnwindSafe(|| model.recognize(&chunk, &inner.cancel)));
+            if inner.abandoned.load(Ordering::Relaxed) {
+                // `finish` gave up and cancelled the model: that error is not a failure.
+                break;
+            }
             match result {
                 Ok(Ok(found)) => {
                     errors = 0;
@@ -435,8 +471,10 @@ impl LiveSession {
             segments: Mutex::new(Vec::new()),
             events,
             cancel: AtomicBool::new(false),
+            abandoned: AtomicBool::new(false),
             failure: Mutex::new(None),
             dropped_ms: AtomicU64::new(0),
+            last_lag: Mutex::new(None),
             dir: request.dir,
             base: request.base,
             model_id: request.model_id,
@@ -459,7 +497,9 @@ impl LiveSession {
 
     /// Ends the session: no more audio is taken, what was collected is transcribed, and the draft
     /// is written. Waits up to `grace` for that. If the model is still busy by then, what is ready
-    /// is saved now and the rest follows in the background.
+    /// is saved now, the model is told to stop (it aborts inside its compute loop), and its thread
+    /// ends and drops it. The text after that point is not in the draft; the full transcript after
+    /// Stop covers it.
     pub fn finish(mut self, grace: Duration) -> LiveOutcome {
         self.tap.detach();
         let deadline = Instant::now() + grace;
@@ -477,6 +517,9 @@ impl LiveSession {
             }
         }
         let vtt = if still_running {
+            self.inner.abandoned.store(true, Ordering::Relaxed);
+            self.inner.cancel.store(true, Ordering::Relaxed);
+            self.inner.wake.notify_all();
             match self.inner.write_vtt() {
                 Ok(path) => path,
                 Err(e) => {
@@ -1020,23 +1063,29 @@ mod tests {
     }
 
     #[test]
-    fn finish_with_a_busy_model_saves_what_is_ready_then_the_rest_follows() {
+    fn finish_with_a_busy_model_saves_what_is_ready_cancels_the_model_and_lets_it_go() {
         let dir = temp_dir();
         let (tap, events) = (LiveTap::default(), Arc::new(Events::default()));
-        // The first chunk comes back at once; the second waits on `second_gate`.
-        let second_gate = Fake::shut_gate();
+        // The first chunk comes back at once; the second never does, unless it is cancelled.
+        let dropped = Arc::new(AtomicBool::new(false));
         struct Slow {
-            gate: Arc<(Mutex<bool>, Condvar)>,
+            dropped: Arc<AtomicBool>,
             n: u32,
         }
+        impl Drop for Slow {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
         impl Recognizer for Slow {
-            fn recognize(&mut self, chunk: &Chunk, _cancel: &AtomicBool) -> Result<Vec<Segment>, transcribe::TranscribeError> {
+            fn recognize(&mut self, chunk: &Chunk, cancel: &AtomicBool) -> Result<Vec<Segment>, transcribe::TranscribeError> {
                 self.n += 1;
                 if self.n >= 2 {
-                    let mut open = self.gate.0.lock().unwrap();
-                    while !*open {
-                        open = self.gate.1.wait(open).unwrap();
+                    // Like whisper.cpp's abort callback, the cancel flag is polled while it works.
+                    while !cancel.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(10));
                     }
+                    return Err(transcribe::TranscribeError::Cancelled);
                 }
                 Ok(vec![Segment {
                     start_ms: chunk.start_ms,
@@ -1046,7 +1095,7 @@ mod tests {
                 }])
             }
         }
-        let slow = Slow { gate: second_gate.clone(), n: 0 };
+        let slow = Slow { dropped: dropped.clone(), n: 0 };
         let session = LiveSession::start(
             request(&dir, vec![TrackKind::Mic]),
             &tap,
@@ -1067,13 +1116,58 @@ mod tests {
         assert!(outcome.still_running, "{outcome:?}");
         assert!(vtt(&dir).is_some_and(|d| d.contains("chunk 1") && !d.contains("chunk 2")), "what was ready is saved at once");
 
-        release(&second_gate);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !vtt(&dir).is_some_and(|d| d.contains("chunk 2")) {
-            assert!(Instant::now() < deadline, "the background finish never rewrote the draft");
-            thread::sleep(Duration::from_millis(20));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !dropped.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the cancelled model was never dropped");
+            thread::sleep(Duration::from_millis(10));
         }
+        assert_eq!(events.notices(), vec![], "a cancel at give-up is not a failure");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_second_of_silence_sends_at_most_a_couple_of_statuses_not_one_per_message() {
+        let dir = temp_dir();
+        let (tap, events) = (LiveTap::default(), Arc::new(Events::default()));
+        let session =
+            LiveSession::start(request(&dir, vec![TrackKind::Mic]), &tap, events.clone(), Fake::new(&Fake::open_gate()).builder())
+                .unwrap();
+        feed(&tap, 0, 1_000, false); // 50 messages of 20 ms
+        let _ = session.finish(Duration::from_secs(10));
+        let sent = events.statuses.lock().unwrap().len();
+        assert!((1..=2).contains(&sent), "{sent} statuses for 50 messages");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_lag_that_moves_a_second_or_more_is_reported_and_one_that_stays_is_not() {
+        let events = Arc::new(Events::default());
+        let inner = Inner {
+            backlog: Mutex::new(Backlog::default()),
+            wake: Condvar::new(),
+            segments: Mutex::new(Vec::new()),
+            events: events.clone(),
+            cancel: AtomicBool::new(false),
+            abandoned: AtomicBool::new(false),
+            failure: Mutex::new(None),
+            dropped_ms: AtomicU64::new(0),
+            last_lag: Mutex::new(None),
+            dir: PathBuf::new(),
+            base: String::new(),
+            model_id: String::new(),
+        };
+        inner.report_lag(0);
+        inner.report_lag(0);
+        inner.report_lag(400);
+        assert_eq!(events.statuses.lock().unwrap().len(), 2, "the first, then 0 to non-zero");
+        inner.report_lag(900);
+        inner.report_lag(5_000);
+        assert_eq!(events.statuses.lock().unwrap().len(), 2, "a big move inside the same second waits");
+        thread::sleep(Duration::from_millis(1_050));
+        inner.report_lag(5_000);
+        assert_eq!(events.statuses.lock().unwrap().len(), 3, "a second later it goes out");
+        inner.report_lag(0);
+        assert_eq!(events.statuses.lock().unwrap().len(), 4, "back to zero is always said");
     }
 
     #[test]

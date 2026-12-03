@@ -562,7 +562,7 @@ impl Engine {
                 .unwrap_or(0);
             return self.begin_live(origin).map_err(|e| e.to_string());
         }
-        self.end_live(LIVE_FINISH_GRACE);
+        self.end_live_in_background();
         Ok(())
     }
 
@@ -588,15 +588,18 @@ impl Engine {
         Ok(())
     }
 
-    /// Ends the live session, if one runs, and logs what it left. Never touches the manifest.
-    fn end_live(&mut self, grace: Duration) {
+    /// Detaches the live session from the recording and lets a short-lived thread finish it, so
+    /// the caller (a window command holding the app's lock) returns at once. The draft is saved by
+    /// that thread within [`LIVE_FINISH_GRACE`].
+    fn end_live_in_background(&mut self) {
         let Some(active) = self.active.as_mut() else {
             return;
         };
         let Some(session) = active.live.take() else {
             return;
         };
-        finish_live(&self.log, active.manifest.client_recording_id, session, grace);
+        let (log, id) = (self.log.clone(), active.manifest.client_recording_id);
+        thread::spawn(move || finish_live(&log, id, session, LIVE_FINISH_GRACE));
     }
 
     /// Loads the usage counters from `path` and keeps writing them there.
@@ -2354,13 +2357,8 @@ mod tests {
         gate: Arc<(Mutex<bool>, Condvar)>,
         /// `(start_ms, end_ms)` of every chunk the model was given.
         chunks: Arc<Mutex<Vec<(u64, u64)>>>,
-    }
-
-    impl LiveProbe {
-        fn release(&self) {
-            *self.gate.0.lock().unwrap() = true;
-            self.gate.1.notify_all();
-        }
+        /// Set when the model is dropped, as a real one is when its thread ends.
+        dropped: Arc<AtomicBool>,
     }
 
     struct SilentEvents;
@@ -2384,16 +2382,26 @@ mod tests {
         probe: LiveProbe,
     }
 
+    impl Drop for Hears {
+        fn drop(&mut self) {
+            self.probe.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
     impl Recognizer for Hears {
-        fn recognize(&mut self, chunk: &Chunk, _cancel: &AtomicBool) -> Result<Vec<transcribe::Segment>, transcribe::TranscribeError> {
+        fn recognize(&mut self, chunk: &Chunk, cancel: &AtomicBool) -> Result<Vec<transcribe::Segment>, transcribe::TranscribeError> {
             self.probe.chunks.lock().unwrap().push((chunk.start_ms, chunk.end_ms()));
             match self.model {
                 Model::Errors => Err(transcribe::TranscribeError::Whisper("out of memory".into())),
                 Model::Panics => panic!("the live model crashed"),
                 _ => {
                     let mut open = self.probe.gate.0.lock().unwrap();
+                    // A stuck model checks the cancel flag as whisper.cpp's abort callback does.
                     while self.model == Model::Stuck && !*open {
-                        open = self.probe.gate.1.wait(open).unwrap();
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err(transcribe::TranscribeError::Cancelled);
+                        }
+                        open = self.probe.gate.1.wait_timeout(open, Duration::from_millis(20)).unwrap().0;
                     }
                     Ok(vec![transcribe::Segment {
                         start_ms: chunk.start_ms,
@@ -2431,6 +2439,7 @@ mod tests {
             starts: Arc::new(AtomicU64::new(0)),
             gate: Arc::new((Mutex::new(false), Condvar::new())),
             chunks: Arc::new(Mutex::new(Vec::new())),
+            dropped: Arc::new(AtomicBool::new(false)),
         };
         rig.engine.set_live_factory(Box::new(FakeLive { model, notifier: rig.notes.clone(), probe: probe.clone() }));
         (rig, probe.starts.clone(), probe)
@@ -2550,7 +2559,11 @@ mod tests {
         rig.engine.set_live(false).unwrap();
         assert!(!rig.engine.live_view().running);
         let dir = rig.engine.recording_folder().unwrap();
-        assert!(live_file(&dir).exists(), "the draft is saved when live is switched off");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !live_file(&dir).exists() {
+            assert!(Instant::now() < deadline, "the draft was not saved after live was switched off");
+            thread::sleep(Duration::from_millis(20));
+        }
 
         let refused = rig.engine.set_live(true).unwrap_err();
         assert_eq!(refused, "Live transcript already ended for this recording.");
@@ -2660,13 +2673,32 @@ mod tests {
         assert!(took < Duration::from_secs(8), "Stop took {took:?}");
         let dir = only_folder(&rig.root);
         the_recording_is_whole(&dir);
-        // Let the model go: it finishes in the background and the draft appears.
-        probe.release();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !live_file(&dir).exists() {
-            assert!(Instant::now() < deadline, "the background finish never wrote the draft");
+        // Stop gave up on the model and cancelled it: its thread ends and the model is dropped,
+        // with nobody releasing it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !probe.dropped.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the stuck model was never cancelled and dropped");
             thread::sleep(Duration::from_millis(20));
         }
+        cleanup(&rig);
+    }
+
+    #[test]
+    fn turning_live_off_returns_at_once_even_with_a_stuck_model_and_the_model_is_let_go() {
+        let (mut rig, _, probe) = live_rig(Model::Stuck, true);
+        rig.engine.manual_start();
+        thread::sleep(Duration::from_millis(1_200));
+        let started = Instant::now();
+        rig.engine.set_live(false).unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500), "set_live(false) waited: {:?}", started.elapsed());
+        assert!(!rig.engine.live_view().running);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !probe.dropped.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the stuck model was never cancelled and dropped");
+            thread::sleep(Duration::from_millis(20));
+        }
+        rig.engine.handle(Event::Stop);
+        the_recording_is_whole(&only_folder(&rig.root));
         cleanup(&rig);
     }
 
