@@ -174,7 +174,7 @@ Speed labels show measured real-time factors only. Until a Mac and Windows measu
 | 5 | bruhaOS: migration 0035, transcript kind, append endpoint | done (0035 applied to the shared local DB only; prod apply is the hub's, before deploy) | bruhaOS 1869708 | 2026-12-03 |
 | 6 | Client: transcript upload via append | done | e2c8842 | 2026-12-04 |
 | 7 | App window: Library, Record, Engines, Transcript, Live views | done (window runtime on macOS, Windows and Linux UNVERIFIED by operator decision) | de340b2 | 2026-12-04 |
-| 8 | Security Audit: downloader, asset scope, IPC, append endpoint | pending | — | — |
+| 8 | Security Audit: downloader, asset scope, IPC, append endpoint | done (0 critical/high; 1 MEDIUM fixed in bruhaOS: retired transcript upload URLs bypassed the daily budget → budget counts live-URL rows at the cap, delayed finalise + re-remove, transcript cap 5 MB, sweep orders finalisable first; local only, never pushed. Hardening not fixed: model load checks size not SHA; no per-window command scoping) | bruhaOS 8fc7da6, b1eb260 | 2026-12-04 |
 | 9 | Chrome Web Store package and listing | done (Publishing, the privacy policy page and the store item ID are Nayu's; placeholders listed in `store/`) | 8f9270f | 2026-12-04 |
 | 10 | e2e, docs, CI installers, screenshots | pending | — | — |
 | 11 | Mic failure and mic-switch recovery (added 2026-12-03; runs after Task 3, before Task 4) | done | 9f401a0 | 2026-12-04 |
