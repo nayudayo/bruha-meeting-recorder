@@ -175,7 +175,7 @@ Speed labels show measured real-time factors only. Until a Mac and Windows measu
 | 6 | Client: transcript upload via append | done | e2c8842 | 2026-12-04 |
 | 7 | App window: Library, Record, Engines, Transcript, Live views | done (window runtime on macOS, Windows and Linux UNVERIFIED by operator decision) | de340b2 | 2026-12-04 |
 | 8 | Security Audit: downloader, asset scope, IPC, append endpoint | pending | — | — |
-| 9 | Chrome Web Store package and listing | pending | — | — |
+| 9 | Chrome Web Store package and listing | done (Publishing, the privacy policy page and the store item ID are Nayu's; placeholders listed in `store/`) | 8f9270f | 2026-12-04 |
 | 10 | e2e, docs, CI installers, screenshots | pending | — | — |
 | 11 | Mic failure and mic-switch recovery (added 2026-12-03; runs after Task 3, before Task 4) | done | 9f401a0 | 2026-12-04 |
 
@@ -335,6 +335,7 @@ Fix MEDIUM and above through an sdd fix task, as before.
 - `crates/native-host/src/install.rs` and `scripts/build-host.mjs`: `allowed_origins` = dev ID + optional `BRUHA_STORE_EXTENSION_ID`.
 - `store/`: `listing.md` (name, summary ≤132 chars, description), `privacy-policy.md`, `permissions.md` (single purpose, one justification each for nativeMessaging, tabs and the meet.google.com host access; no remote code; data use), `assets/` (icon 128, screenshots 1280×800 ×3 rendered from Meet fixtures plus the app window, small promo tile 440×280).
 - `README.md` "Publish to Chrome Web Store" steps for Nayu.
+- Amended 2026-12-04 (support files the task needed, found in spec review): `scripts/lib/store-package.mjs` and `.d.mts` (package rules, zip writer, store ID check), `extension/icons/icon-{16,32,48,128}.png` (the store reads the 128 icon from the zip, so the manifest now names icons), `extension/manifest.json` and `extension/vite.config.ts` (icons), `extension/src/store-package.test.ts` (the tests below), `crates/native-host/tests/host_binary.rs`, and a `store/*.zip` line in `.gitignore`.
 **Tests:**
 - The store manifest has no `key` and keeps the permissions.
 - `allowed_origins` contains both IDs when set and only the dev ID when unset.
