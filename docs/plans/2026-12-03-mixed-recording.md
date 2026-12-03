@@ -78,7 +78,7 @@ plan_type: full
 **Purpose:** Upload only the mixed file and the speaker timeline; keep the separate tracks local; preset the address.
 **Preconditions:** Task 1 passed.
 **Files:**
-- Modify: `crates/recorder-core/src/upload.rs` (new `mixed` kind; build the upload set), `crates/recorder-core/src/manifest.rs` (record the mixed track), `app/src-tauri/src/uploader.rs`, `app/src-tauri/src/engine.rs` (notice for the fallback), `app/src-tauri/src/recovery.rs` (a recovered recording is mixed before upload), `crates/recorder-cli/src/main.rs` (`upload` command uses the same path), `app/src-tauri/src/settings.rs` (default address), `app/src/` settings view if it shows "not set" text, `README.md`, `DESIGN.md`
+- Modify: `crates/recorder-core/src/upload.rs` (new `mixed` kind; build the upload set), `crates/recorder-core/src/manifest.rs` (record the mixed track), `app/src-tauri/src/uploader.rs`, `app/src-tauri/src/engine.rs` (notice for the fallback), `app/src-tauri/src/recovery.rs` (a recovered recording is mixed before upload), `crates/recorder-cli/src/main.rs` (`upload` command uses the same path), `app/src-tauri/src/settings.rs` (default address), `app/src/` settings view if it shows "not set" text, `app/src-tauri/src/lib.rs` (`save_settings` stores the default for an empty box), `app/index.html` and `app/consent.html` (address placeholder and hint), `README.md`, `DESIGN.md`
 - Test: alongside each file, plus `crates/recorder-core/tests/upload_worker.rs`
 **Behaviour:**
 - After Stop (and for a recovered recording), mix before upload, off the engine lock (the tray must stay responsive; see the Task 13 deadlock fix).
