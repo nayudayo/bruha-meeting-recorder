@@ -172,7 +172,7 @@ Speed labels show measured real-time factors only. Until a Mac and Windows measu
 | 3 | Model catalogue and downloader | done | b86fe55 | 2026-12-03 |
 | 4 | Live transcription pipeline | done | 1c35803 | 2026-12-04 |
 | 5 | bruhaOS: migration 0035, transcript kind, append endpoint | done (0035 applied to the shared local DB only; prod apply is the hub's, before deploy) | bruhaOS 1869708 | 2026-12-03 |
-| 6 | Client: transcript upload via append | pending | — | — |
+| 6 | Client: transcript upload via append | done | e2c8842 | 2026-12-04 |
 | 7 | App window: Library, Record, Engines, Transcript, Live views | pending | — | — |
 | 8 | Security Audit: downloader, asset scope, IPC, append endpoint | pending | — | — |
 | 9 | Chrome Web Store package and listing | pending | — | — |
