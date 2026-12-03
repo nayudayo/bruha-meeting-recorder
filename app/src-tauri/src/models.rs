@@ -665,7 +665,13 @@ pub fn load_state(path: &Path, log: &Logger) -> Result<ModelState, ModelError> {
                 path.display(),
                 aside.display()
             ));
-            fs::rename(path, &aside).map_err(disk("The unreadable model settings could not be moved aside"))?;
+            // NotFound: another caller already moved it aside, which is the outcome wanted.
+            match fs::rename(path, &aside) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    return Err(disk("The unreadable model settings could not be moved aside")(e));
+                }
+                _ => {}
+            }
             Ok(ModelState::default())
         }
     }
@@ -813,7 +819,13 @@ impl Models {
     /// Stops the running download of `id`. The partial file stays, so a later download resumes.
     pub fn cancel(&self, id: &str) -> Result<(), ModelError> {
         self.entry(id)?;
-        if let Some(running) = self.active().as_ref().filter(|a| a.id == id) {
+        // The running job is cancelled when `id` is the model it was started for or a file it
+        // fetches on the way (the voice detector); the window may offer Cancel on either.
+        let running_job = self.active();
+        let covers = |a: &Active| {
+            a.id == id || self.entry(&a.id).is_ok_and(|e| e.needs.iter().any(|n| *n == id))
+        };
+        if let Some(running) = running_job.as_ref().filter(|a| covers(a)) {
             running.cancel.store(true, Ordering::Relaxed);
         }
         Ok(())
@@ -868,12 +880,17 @@ impl Models {
 
     /// The model to use for `usage`: the saved choice, else the built-in default.
     pub fn default_id(&self, usage: Usage) -> Result<String, ModelError> {
+        let _guard = self.state_lock.lock().unwrap_or_else(|e| e.into_inner());
         let state = load_state(&self.state_path, &self.log)?;
-        Ok(state
+        Ok(self.resolve_default(&state, usage))
+    }
+
+    fn resolve_default(&self, state: &ModelState, usage: Usage) -> String {
+        state
             .saved_default(usage)
             .filter(|id| self.entry(id).is_ok())
             .cloned()
-            .unwrap_or_else(|| builtin_default(usage).to_owned()))
+            .unwrap_or_else(|| builtin_default(usage).to_owned())
     }
 
     /// Stores the real-time factor a finished transcription measured for `id`. The transcription
@@ -890,10 +907,15 @@ impl Models {
     }
 
     pub fn list(&self, free: &dyn Fn(&Path) -> io::Result<u64>) -> Result<ModelsView, ModelError> {
-        let state = load_state(&self.state_path, &self.log)?;
+        // The slot lock is taken and released first: `delete` takes slot then state, so this order
+        // never waits on a lock the other way round.
         let downloading = self.active().as_ref().map(|a| a.id.clone());
-        let default_files = self.default_id(Usage::Files)?;
-        let default_live = self.default_id(Usage::Live)?;
+        let state = {
+            let _guard = self.state_lock.lock().unwrap_or_else(|e| e.into_inner());
+            load_state(&self.state_path, &self.log)?
+        };
+        let default_files = self.resolve_default(&state, Usage::Files);
+        let default_live = self.resolve_default(&state, Usage::Live);
         let models = self
             .catalogue
             .iter()
@@ -1406,6 +1428,79 @@ mod tests {
         assert!(matches!(models.cancel("nope"), Err(ModelError::Unknown(_))));
         drop(guard);
         models.cancel("small-q8_0").unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cancelling_the_voice_detector_cancels_the_model_download_that_fetches_it() {
+        let dir = temp_dir();
+        let models = Models::new(dir.join("models"), dir.join("models.json"), Logger::default());
+        let guard = models.begin("large-v3").unwrap();
+        models.cancel("small-q8_0").unwrap();
+        assert!(!guard.cancel.load(Ordering::Relaxed), "a model this job does not fetch");
+        models.cancel(SILERO_ID).unwrap();
+        assert!(guard.cancel.load(Ordering::Relaxed), "the detector belongs to the running job");
+        drop(guard);
+
+        let idle = models.begin("small-q8_0").unwrap();
+        models.cancel("large-v3").unwrap();
+        assert!(!idle.cancel.load(Ordering::Relaxed), "another model's cancel changes nothing");
+        drop(idle);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_corrupt_state_file_read_by_many_callers_at_once_never_errors() {
+        let dir = temp_dir();
+        let state = dir.join("models.json");
+        fs::write(&state, b"{ not json").unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let readers: Vec<_> = (0..16)
+            .map(|_| {
+                let (barrier, state) = (barrier.clone(), state.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    load_state(&state, &Logger::default())
+                })
+            })
+            .collect();
+        for reader in readers {
+            assert_eq!(reader.join().unwrap().unwrap(), ModelState::default(), "a lost move-aside race is fine");
+        }
+        assert_eq!(fs::read(dir.join("models.json.unreadable")).unwrap(), b"{ not json");
+
+        fs::write(&state, b"{ not json").unwrap();
+        let models = Arc::new(Models::new(dir.join("models"), state.clone(), Logger::default()));
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let lists: Vec<_> = (0..8)
+            .map(|_| {
+                let (barrier, models) = (barrier.clone(), models.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    models.list(&plenty).map(|v| (v.default_files, v.default_live))
+                })
+            })
+            .collect();
+        for list in lists {
+            let (files, _) = list.join().unwrap().unwrap();
+            assert_eq!(files, DEFAULT_FILES_ID);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_list_takes_both_defaults_from_one_read_of_the_state() {
+        let dir = temp_dir();
+        let models = Models::new(dir.join("models"), dir.join("models.json"), Logger::default());
+        pretend_installed(&models, "large-v3");
+        pretend_installed(&models, "small-q8_0");
+        models.set_default(Usage::Files, "large-v3").unwrap();
+        models.set_default(Usage::Live, "small-q8_0").unwrap();
+        let view = models.list(&plenty).unwrap();
+        assert_eq!((view.default_files.as_str(), view.default_live.as_str()), ("large-v3", "small-q8_0"));
+        let find = |id: &str| view.models.iter().find(|m| m.entry.id == id).unwrap();
+        assert_eq!(find("large-v3").default_for, [Usage::Files]);
+        assert_eq!(find("small-q8_0").default_for, [Usage::Live]);
         fs::remove_dir_all(&dir).unwrap();
     }
 
