@@ -1,4 +1,14 @@
+---
+plan_type: full
+---
+
 # Mixed recording upload and default address (follow-up to 2026-12-01-meeting-recorder)
+
+**Files Touched:**
+- Recorder repo: `crates/recorder-core/src/mix.rs` (new), `crates/recorder-core/src/lib.rs`, `crates/recorder-core/src/naming.rs`, `crates/recorder-core/src/upload.rs`, `crates/recorder-core/src/manifest.rs`, `crates/recorder-core/tests/upload_worker.rs`, `crates/recorder-core/tests/contract_local.rs`, `app/src-tauri/src/uploader.rs`, `app/src-tauri/src/engine.rs`, `app/src-tauri/src/recovery.rs`, `app/src-tauri/src/settings.rs`, `app/src/` (settings view), `crates/recorder-cli/src/main.rs`, `e2e/recordings-flow.mjs`, `README.md`, `DESIGN.md`, this plan.
+- bruhaOS repo (worktree `/Users/nayu/code/bruhaOS/.claude/worktrees/1175-mixed-recording`): `web/db/migrations/0034_recording_mixed_kind.sql` (new), `web/db/rollback/0034_down.sql` (new), `web/src/shared/domain/recordings.ts`, the recordings upload API routes, `web/src/app/(crm)/os/(app)/recordings/recordingItems.ts`, `web/src/app/(crm)/os/(app)/recordings/RecordingRow.tsx`, `web/playwright/recordingsSeed.mjs`, `web/DESIGN.md`, plus their tests.
+
+**Review note:** no bob round and no PLAN gate (hub-confirmed 2026-12-03: "no PLAN gate needed — go with the 4 tasks as written"). Each task gets isolated spec + code review.
 
 **Request (hub dispatch, 2026-12-03, Nayu verbatim):** "why is it separate? and then the meeting audio doesn't have the audio from the mic? if its uploaded to the bruhaos, it should just include the single audio file + the timestamps for the speakers etc no?" Nayu's pick: "One mixed file + speakers". Also: preset the default bruhaOS address to `https://os.bruhaos.com` (field still editable); Nayu hit the empty-address trap.
 
