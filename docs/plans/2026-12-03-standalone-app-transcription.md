@@ -176,7 +176,7 @@ Speed labels show measured real-time factors only. Until a Mac and Windows measu
 | 7 | App window: Library, Record, Engines, Transcript, Live views | done (window runtime on macOS, Windows and Linux UNVERIFIED by operator decision) | de340b2 | 2026-12-04 |
 | 8 | Security Audit: downloader, asset scope, IPC, append endpoint | done (0 critical/high; 1 MEDIUM fixed in bruhaOS: retired transcript upload URLs bypassed the daily budget → budget counts live-URL rows at the cap, delayed finalise + re-remove, transcript cap 5 MB, sweep orders finalisable first; local only, never pushed. Hardening not fixed: model load checks size not SHA; no per-window command scoping) | bruhaOS 8fc7da6, b1eb260 | 2026-12-04 |
 | 9 | Chrome Web Store package and listing | done (Publishing, the privacy policy page and the store item ID are Nayu's; placeholders listed in `store/`) | 8f9270f | 2026-12-04 |
-| 10 | e2e, docs, CI installers, screenshots | pending | — | — |
+| 10 | e2e, docs, CI installers, screenshots | code done; CI installers BLOCKED (GitHub billing, run 47192338945) | d8dcbb1 | 2026-12-04 |
 | 11 | Mic failure and mic-switch recovery (added 2026-12-03; runs after Task 3, before Task 4) | done | 9f401a0 | 2026-12-04 |
 
 ## Task 1: Always mix after Stop; local library index
