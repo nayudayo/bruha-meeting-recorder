@@ -53,6 +53,10 @@ pub const ERR_KEY_REJECTED: &str = "Key not accepted — replace it in Settings"
 pub const ERR_DAILY_LIMIT: &str = "Daily upload limit reached — use Retry upload tomorrow";
 pub const ERR_FILE_MISSING: &str = "file moved or deleted";
 pub const ERR_NO_CONNECTION: &str = "No connection";
+/// A recording pinned to the mixed set whose mix cannot be made again. A retry fails the same
+/// way, so the tray line offers no retry.
+pub const ERR_MIX_REMAKE: &str =
+    "Couldn't remake the mixed file, so this recording wasn't uploaded. It's still on your Desktop.";
 pub const MSG_DELETED: &str = "Deleted on bruhaOS — not uploaded again";
 const MSG_BAD_ANSWER: &str = "bruhaOS answered in a form this app does not understand";
 const MSG_FILE_CHANGED: &str = "A file changed on disk while it was uploading";
@@ -1128,8 +1132,7 @@ fn upload_one(
     };
     let chosen = if manifest.mixed.is_empty() { AudioSet::Tracks } else { AudioSet::Mixed };
     if item.audio_set == Some(AudioSet::Mixed) && chosen == AudioSet::Tracks {
-        let reason = "Couldn't remake the mixed file, so this recording wasn't uploaded. It's still on your Desktop.";
-        return fail(queue, id, permanent_attempts(started_with), reason, None, None);
+        return fail(queue, id, permanent_attempts(started_with), ERR_MIX_REMAKE, None, None);
     }
     let files = match files_on_disk(dir, &manifest) {
         Ok(files) => files,

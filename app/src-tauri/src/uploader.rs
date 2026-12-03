@@ -11,7 +11,8 @@ use std::time::{Duration, SystemTime};
 use chrono::{DateTime, Local};
 use recorder_core::manifest::RecordingManifest;
 use recorder_core::upload::{
-    self, ERR_DAILY_LIMIT, ERR_FILE_MISSING, ERR_KEY_REJECTED, ERR_NO_CONNECTION, HttpClient,
+    self, ERR_DAILY_LIMIT, ERR_FILE_MISSING, ERR_KEY_REJECTED, ERR_MIX_REMAKE, ERR_NO_CONNECTION,
+    HttpClient,
     ItemState, QueueItem, RunOutcome, Timeouts, UploadEvent, UploadQueue, WorkerSettings,
 };
 use uuid::Uuid;
@@ -91,6 +92,8 @@ pub fn failure_for(last_error: &str, next_at: Option<SystemTime>) -> UploadFailu
         UploadFailure::DailyLimit
     } else if last_error == ERR_FILE_MISSING {
         UploadFailure::FileMissing
+    } else if last_error == ERR_MIX_REMAKE {
+        UploadFailure::Other(last_error.to_string())
     } else if last_error.starts_with(ERR_NO_CONNECTION) {
         match next_at {
             Some(at) => UploadFailure::Offline { retry_at: hhmm(at) },
@@ -537,6 +540,19 @@ mod tests {
         assert_eq!(
             failure_for("No connection: dns error", Some(at)),
             UploadFailure::Offline { retry_at: hhmm(at) }
+        );
+    }
+
+    #[test]
+    fn upload_a_remake_failure_offers_no_retry_but_an_ordinary_failure_still_does() {
+        assert_eq!(
+            failure_for(ERR_MIX_REMAKE, None),
+            UploadFailure::Other(ERR_MIX_REMAKE.to_string())
+        );
+        assert!(!ERR_MIX_REMAKE.contains("Retry"));
+        assert_eq!(
+            failure_for("bruhaOS refused the recording (title)", None),
+            UploadFailure::Other("bruhaOS refused the recording (title) — use Retry upload".into())
         );
     }
 
