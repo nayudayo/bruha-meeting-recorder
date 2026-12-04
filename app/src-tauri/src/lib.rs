@@ -233,6 +233,19 @@ fn open_consent(app: &AppHandle) {
     open_window(app, CONSENT_WINDOW, "consent.html", "Bruha Recorder");
 }
 
+/// Opens or focuses the window the user belongs in: the main window once consent is given,
+/// the consent window before that. Used by a second launch and by a click on the Dock icon.
+fn open_front(app: &AppHandle) {
+    let consented = app
+        .try_state::<SharedState>()
+        .is_none_or(|s| lock(&s).engine.settings().consent_acknowledged);
+    if consented {
+        window::open_main(app);
+    } else {
+        open_consent(app);
+    }
+}
+
 fn open_settings(app: &AppHandle) {
     open_window(app, SETTINGS_WINDOW, "index.html", "Bruha Recorder Settings");
 }
@@ -536,17 +549,7 @@ fn saved_hook(mix: Sender<PathBuf>, uploads: Sender<Wake>) -> Box<dyn Fn(PathBuf
 
 pub fn run() {
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            // Before consent the consent window is the only window.
-            let consented = app
-                .try_state::<SharedState>()
-                .is_none_or(|s| lock(&s).engine.settings().consent_acknowledged);
-            if consented {
-                window::open_main(app);
-            } else {
-                open_consent(app);
-            }
-        }))
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| open_front(app)))
         .plugin(tauri_plugin_notification::init())
         .invoke_handler(tauri::generate_handler![
             get_settings,
@@ -578,7 +581,7 @@ pub fn run() {
         ])
         .setup(|app| {
             #[cfg(target_os = "macos")]
-            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            app.set_activation_policy(tauri::ActivationPolicy::Regular);
 
             let handle = app.handle().clone();
             let config_dir = handle.path().app_config_dir()?;
@@ -692,6 +695,9 @@ pub fn run() {
     app.run(|handle, event| match event {
         // Closing the last window must not quit a tray app.
         RunEvent::ExitRequested { api, code, .. } if code.is_none() => api.prevent_exit(),
+        // A click on the Dock icon brings the app back, also after its window was closed.
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => open_front(handle),
         RunEvent::Exit => {
             if let Some(transcriber) = handle.try_state::<Arc<Transcriber>>() {
                 transcriber.shutdown();

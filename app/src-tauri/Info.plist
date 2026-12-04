@@ -8,8 +8,6 @@
   <string>Bruha Recorder records your microphone as a separate track.</string>
   <key>NSDesktopFolderUsageDescription</key>
   <string>Bruha Recorder saves your recordings to the Desktop.</string>
-  <key>LSUIElement</key>
-  <true/>
   <key>LSMinimumSystemVersion</key>
   <string>14.2</string>
 </dict>

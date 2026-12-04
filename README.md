@@ -106,7 +106,9 @@ The tray menu has "Open Bruha Recorder". It opens the main window, which has thr
 - **Engines:** the model list. Each card shows size, what it is for, license, Tagalog word error rate and measured speed, with Download, Cancel, Delete and Set default.
 - **Transcript:** opens from a Library row. It lists the segments with times and speaker names, with Copy and Open file.
 
-Closing the window while a recording runs only hides it. The recording and the tray keep going, and "Open Bruha Recorder" brings it back. With nothing recording, closing the window closes it, and the app stays in the tray. Quit is in the tray menu.
+The app shows in the Dock and Cmd-Tab on a Mac, and in the taskbar on Windows and Linux while the window is open. The tray icon stays too.
+
+Closing the window while a recording runs only hides it. The recording and the tray keep going, and "Open Bruha Recorder" or a click on the Dock icon brings it back. With nothing recording, closing the window closes it, and the app stays in the tray. Quit is in the tray menu. On a Mac, Quit from the Dock also works, and it stops and saves a recording that is running.
 
 ## Permissions
 
