@@ -180,7 +180,7 @@ Speed labels show measured real-time factors only. Until a Mac and Windows measu
 | 11 | Mic failure and mic-switch recovery (added 2026-12-03; runs after Task 3, before Task 4) | done | 9f401a0 | 2026-12-04 |
 | 12 | In-app updates (added 2026-12-04) | done (release path verified by Opera on the v0.2.0 tag run) | a21c0ca | 2026-12-05 |
 | 13 | Fix two flaky CI tests (added 2026-12-05) | done | ef90b35 | 2026-12-05 |
-| 14 | Fix the engine test timing flakes (added 2026-12-05) | in review | - | 2026-12-05 |
+| 14 | Fix the engine test timing flakes (added 2026-12-05) | done | 21d8858 | 2026-12-05 |
 
 ## Task 1: Always mix after Stop; local library index
 **Repo:** recorder.
