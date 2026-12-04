@@ -112,6 +112,13 @@ pub fn run<R: Read, W: Write>(mut input: R, mut output: W) -> io::Result<()> {
                 let t = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_micros());
+                if cfg!(windows) && i == 2 {
+                    let name = std::env::var(crate::socket::OVERRIDE_ENV).unwrap_or_default();
+                    let path = format!(r"\\.\pipe\{name}");
+                    let rw = std::fs::OpenOptions::new().read(true).write(true).open(&path);
+                    eprintln!("DIAG std rw open {path}: {:?}", rw.as_ref().map(|_| ()));
+                    drop(rw);
+                }
                 match Link::open() {
                     Ok(l) => {
                         eprintln!("DIAG retry {i} succeeded at_us={t}");
