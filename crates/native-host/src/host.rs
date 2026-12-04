@@ -130,6 +130,15 @@ pub fn run<R: Read, W: Write>(mut input: R, mut output: W) -> io::Result<()> {
                         if i < 8 || i % 10 == 9 {
                             eprintln!("DIAG retry {i} interprocess failed at_us={t}: {e2:?}");
                         }
+                        #[cfg(unix)]
+                        if i < 8 {
+                            let name = std::env::var(crate::socket::OVERRIDE_ENV).unwrap_or_default();
+                            let s = std::os::unix::net::UnixStream::connect(&name);
+                            eprintln!("DIAG retry {i} std unix connect right after: {:?}", s.as_ref().map(|_| ()));
+                            if s.is_ok() {
+                                break;
+                            }
+                        }
                         #[cfg(windows)]
                         if i < 8 {
                             let name = std::env::var(crate::socket::OVERRIDE_ENV).unwrap_or_default();

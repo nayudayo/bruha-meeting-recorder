@@ -164,6 +164,36 @@ fn a_message_with_a_line_break_is_refused() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[test]
+fn zz_stress_connect_under_load() {
+    let workers: Vec<_> = (0..8)
+        .map(|t| {
+            thread::spawn(move || {
+                let mut bad = 0;
+                for i in 0..12 {
+                    let path = socket_path(&format!("s{t}x{i}"));
+                    let (lines, app) = fake_app(&path);
+                    let mut host = Host::spawn(&path);
+                    let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        host.call(br#"{"v":1}"#)
+                    }));
+                    if reply.as_deref().ok() != Some(r#"{"ok":true}"#) {
+                        bad += 1;
+                    }
+                    let _ = host.close_and_wait();
+                    let _ = lines.recv_timeout(Duration::from_secs(2));
+                    drop(host);
+                    let _ = std::fs::remove_file(&path);
+                    let _ = app;
+                }
+                bad
+            })
+        })
+        .collect();
+    let bad: i32 = workers.into_iter().map(|w| w.join().unwrap()).sum();
+    diag(format!("DIAG STRESS bad replies = {bad} of 96"));
+}
+
 /// Unix only: Windows resolves the profile folders by API, not by `HOME`, and `--install` also
 /// writes the registry, so a test must not run it for real there.
 #[test]
