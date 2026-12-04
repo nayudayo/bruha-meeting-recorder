@@ -113,49 +113,36 @@ pub fn run<R: Read, W: Write>(mut input: R, mut output: W) -> io::Result<()> {
                 std::env::var(crate::socket::OVERRIDE_ENV)
             );
             let mut again = None;
-            for i in 0..40 {
-                std::thread::sleep(std::time::Duration::from_millis(50));
+            for i in 0..60 {
                 let t = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_micros());
-                #[cfg(windows)]
-                if i < 4 {
-                    use std::os::windows::fs::OpenOptionsExt;
-                    let name = std::env::var(crate::socket::OVERRIDE_ENV).unwrap_or_default();
-                    let path = format!(r"\\.\pipe\{name}");
-                    let mut o = std::fs::OpenOptions::new();
-                    o.read(true).write(true);
-                    let label = match i {
-                        0 => {
-                            o.share_mode(3).custom_flags(0x4000_0000);
-                            "overlapped+share3"
-                        }
-                        1 => {
-                            o.share_mode(3);
-                            "share3"
-                        }
-                        2 => {
-                            o.share_mode(7).custom_flags(0x4000_0000);
-                            "overlapped+share7"
-                        }
-                        _ => "plain",
-                    };
-                    let rw = o.open(&path);
-                    eprintln!("DIAG probe {label} {path} at_us={t}: {:?}", rw.as_ref().map(|_| ()));
-                    drop(rw);
-                }
                 match Link::open() {
                     Ok(l) => {
-                        eprintln!("DIAG retry {i} succeeded at_us={t}");
+                        eprintln!(
+                            "DIAG retry {i} interprocess ok at_us={t} env={:?}",
+                            std::env::var(crate::socket::OVERRIDE_ENV)
+                        );
                         again = Some(l);
                         break;
                     }
                     Err(e2) => {
-                        if i % 10 == 9 {
-                            eprintln!("DIAG retry {i} failed at_us={t}: {e2:?}");
+                        if i < 8 || i % 10 == 9 {
+                            eprintln!("DIAG retry {i} interprocess failed at_us={t}: {e2:?}");
+                        }
+                        #[cfg(windows)]
+                        if i < 8 {
+                            let name = std::env::var(crate::socket::OVERRIDE_ENV).unwrap_or_default();
+                            let path = format!(r"\\.\pipe\{name}");
+                            let rw = std::fs::OpenOptions::new().read(true).write(true).open(&path);
+                            eprintln!("DIAG retry {i} std open right after: {:?}", rw.as_ref().map(|_| ()));
+                            if rw.is_ok() {
+                                break;
+                            }
                         }
                     }
                 }
+                std::thread::sleep(std::time::Duration::from_millis(if i < 20 { 5 } else { 50 }));
             }
             again
         }
