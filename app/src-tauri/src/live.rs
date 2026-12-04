@@ -418,6 +418,11 @@ fn run_recognizer(inner: &Inner, build: RecognizerBuilder) {
         inner.chunk_done();
     }
     drop(recognizer);
+    if inner.abandoned.load(Ordering::Relaxed) {
+        // `finish` gave up and already saved what was ready. The draft is not this thread's to
+        // touch any more: a late write could bring back a draft the engine has since removed.
+        return;
+    }
     if let Err(e) = inner.write_vtt() {
         inner.events.warn(&format!("live transcript not saved: {e}"));
     }
@@ -1068,13 +1073,21 @@ mod tests {
         let (tap, events) = (LiveTap::default(), Arc::new(Events::default()));
         // The first chunk comes back at once; the second never does, unless it is cancelled.
         let dropped = Arc::new(AtomicBool::new(false));
+        // Dropping the model parks the recognizer thread until the test lets it go on, so the test
+        // decides when the thread runs its last lines (after the model is gone).
+        let release = Arc::new(AtomicBool::new(false));
         struct Slow {
             dropped: Arc<AtomicBool>,
+            release: Arc<AtomicBool>,
             n: u32,
         }
         impl Drop for Slow {
             fn drop(&mut self) {
                 self.dropped.store(true, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !self.release.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(5));
+                }
             }
         }
         impl Recognizer for Slow {
@@ -1095,7 +1108,7 @@ mod tests {
                 }])
             }
         }
-        let slow = Slow { dropped: dropped.clone(), n: 0 };
+        let slow = Slow { dropped: dropped.clone(), release: release.clone(), n: 0 };
         let session = LiveSession::start(
             request(&dir, vec![TrackKind::Mic]),
             &tap,
@@ -1122,6 +1135,19 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(events.notices(), vec![], "a cancel at give-up is not a failure");
+
+        // The recognizer thread is parked in the model's drop. With the draft gone, let it run its
+        // last lines: a thread that gave up must not write the draft again. Both threads hold the
+        // session's state, which holds `events`, so once this test is the only owner left they
+        // have ended and nothing can write into `dir` any more (the dir is not removed under them).
+        std::fs::remove_file(dir.join("B - live transcript.vtt")).unwrap();
+        release.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(&events) > 1 {
+            assert!(Instant::now() < deadline, "the session's threads never ended");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(vtt(&dir).is_none(), "a session that gave up writes nothing more");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
