@@ -96,7 +96,11 @@ pub fn run<R: Read, W: Write>(mut input: R, mut output: W) -> io::Result<()> {
     let mut link = match Link::open() {
         Ok(l) => Some(l),
         Err(e) => {
-            eprintln!("DIAG startup connect failed: {e:?}");
+            eprintln!(
+                "DIAG startup connect failed: {e:?} env={:?} pid={}",
+                std::env::var(crate::socket::OVERRIDE_ENV),
+                std::process::id()
+            );
             None
         }
     };

@@ -75,9 +75,11 @@ fn write_frame_raw(out: &mut impl Write, payload: &[u8]) {
 fn fake_app(path: &str) -> (Receiver<Option<String>>, thread::JoinHandle<()>) {
     let _ = std::fs::remove_file(path);
     let listener = listen_custom(path).expect("listener");
+    eprintln!("DIAG listening on {path} (test pid {})", std::process::id());
     let (tx, rx) = channel();
     let handle = thread::spawn(move || {
         let stream = listener.accept().expect("a host connects");
+        eprintln!("DIAG accepted");
         let mut reader = BufReader::new(stream);
         loop {
             let mut line = String::new();
