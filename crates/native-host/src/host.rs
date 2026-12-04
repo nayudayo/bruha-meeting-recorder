@@ -118,11 +118,30 @@ pub fn run<R: Read, W: Write>(mut input: R, mut output: W) -> io::Result<()> {
                 let t = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_micros());
-                if cfg!(windows) && i == 2 {
+                #[cfg(windows)]
+                if i < 4 {
+                    use std::os::windows::fs::OpenOptionsExt;
                     let name = std::env::var(crate::socket::OVERRIDE_ENV).unwrap_or_default();
                     let path = format!(r"\\.\pipe\{name}");
-                    let rw = std::fs::OpenOptions::new().read(true).write(true).open(&path);
-                    eprintln!("DIAG std rw open {path}: {:?}", rw.as_ref().map(|_| ()));
+                    let mut o = std::fs::OpenOptions::new();
+                    o.read(true).write(true);
+                    let label = match i {
+                        0 => {
+                            o.share_mode(3).custom_flags(0x4000_0000);
+                            "overlapped+share3"
+                        }
+                        1 => {
+                            o.share_mode(3);
+                            "share3"
+                        }
+                        2 => {
+                            o.share_mode(7).custom_flags(0x4000_0000);
+                            "overlapped+share7"
+                        }
+                        _ => "plain",
+                    };
+                    let rw = o.open(&path);
+                    eprintln!("DIAG probe {label} {path} at_us={t}: {:?}", rw.as_ref().map(|_| ()));
                     drop(rw);
                 }
                 match Link::open() {
