@@ -96,10 +96,12 @@ pub fn run<R: Read, W: Write>(mut input: R, mut output: W) -> io::Result<()> {
     let mut link = match Link::open() {
         Ok(l) => Some(l),
         Err(e) => {
+            let name = std::env::var(crate::socket::OVERRIDE_ENV).unwrap_or_default();
+            let shown = if cfg!(windows) { format!(r"\\.\pipe\{name}") } else { name.clone() };
             eprintln!(
-                "DIAG startup connect failed: {e:?} env={:?} pid={}",
-                std::env::var(crate::socket::OVERRIDE_ENV),
-                std::process::id()
+                "DIAG startup connect failed: {e:?} env={name:?} pid={} exists={}",
+                std::process::id(),
+                std::path::Path::new(&shown).exists()
             );
             None
         }

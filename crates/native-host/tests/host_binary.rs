@@ -30,6 +30,8 @@ struct Host {
 
 impl Host {
     fn spawn(socket: &str) -> Self {
+        let shown = if cfg!(windows) { format!(r"\\.\pipe\{socket}") } else { socket.to_string() };
+        eprintln!("DIAG at spawn, endpoint {shown} exists={}", std::path::Path::new(&shown).exists());
         let mut child = Command::new(env!("CARGO_BIN_EXE_bruha-recorder-host"))
             .env(OVERRIDE_ENV, socket)
             .stdin(Stdio::piped())
