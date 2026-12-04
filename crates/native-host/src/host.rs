@@ -93,30 +93,20 @@ fn forward(link: &mut Option<Link>, payload: &[u8]) -> String {
 
 /// Runs until Chrome closes its end of the pipe.
 pub fn run<R: Read, W: Write>(mut input: R, mut output: W) -> io::Result<()> {
+    let t0 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros());
     let mut link = match Link::open() {
         Ok(l) => Some(l),
         Err(e) => {
-            let name = std::env::var(crate::socket::OVERRIDE_ENV).unwrap_or_default();
-            let shown = if cfg!(windows) { format!(r"\\.\pipe\{name}") } else { name.clone() };
+            let t1 = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_micros());
             eprintln!(
-                "DIAG startup connect failed: {e:?} env={name:?} pid={} exists={} meta={:?}",
-                std::process::id(),
-                std::path::Path::new(&shown).exists(),
-                std::fs::symlink_metadata(&shown).map(|m| (m.file_type(), m.len()))
+                "DIAG startup connect failed: {e:?} env={:?} started_us={t0} failed_us={t1}",
+                std::env::var(crate::socket::OVERRIDE_ENV)
             );
-            let mut again = None;
-            for i in 0..5 {
-                std::thread::sleep(std::time::Duration::from_millis(2));
-                match Link::open() {
-                    Ok(l) => {
-                        eprintln!("DIAG retry {i} for {name} succeeded");
-                        again = Some(l);
-                        break;
-                    }
-                    Err(e2) => eprintln!("DIAG retry {i} for {name} failed: {e2:?}"),
-                }
-            }
-            again
+            None
         }
     };
     loop {
