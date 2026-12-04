@@ -1375,7 +1375,7 @@ mod tests {
     }
 
     impl ToneStream {
-        fn start(sink: BlockSink) -> Self {
+        fn start(sink: BlockSink, delivered_ms: Arc<AtomicU64>) -> Self {
             let run = Arc::new(AtomicBool::new(true));
             let flag = run.clone();
             let worker = thread::spawn(move || {
@@ -1386,6 +1386,7 @@ mod tests {
                         .collect();
                     n += 960;
                     sink.send(AudioBlock { samples, captured_at: Instant::now() });
+                    delivered_ms.fetch_add(20, Ordering::SeqCst);
                     thread::sleep(Duration::from_millis(20));
                 }
             });
@@ -1414,6 +1415,8 @@ mod tests {
         events: Arc<Mutex<Option<capture::Sender<StreamEvent>>>>,
         /// When set, opening the mic fails with this message.
         refuse: Arc<Mutex<Option<String>>>,
+        /// Milliseconds of tone the mic has handed to the recorder, across every stream it opened.
+        delivered_ms: Arc<AtomicU64>,
     }
 
     impl MicHandle {
@@ -1422,7 +1425,12 @@ mod tests {
                 default: Arc::new(Mutex::new(Some(mic_device(name)))),
                 events: Arc::new(Mutex::new(None)),
                 refuse: Arc::new(Mutex::new(None)),
+                delivered_ms: Arc::new(AtomicU64::new(0)),
             }
+        }
+
+        fn delivered_ms(&self) -> u64 {
+            self.delivered_ms.load(Ordering::SeqCst)
         }
 
         /// The default input from now on; `None` is no microphone at all.
@@ -1462,7 +1470,7 @@ mod tests {
                 return Err(CaptureError::NoMicrophone);
             };
             *self.0.events.lock().unwrap() = Some(events.clone());
-            Ok((ToneStream::start(sink.clone()), Some(device)))
+            Ok((ToneStream::start(sink.clone(), self.0.delivered_ms.clone()), Some(device)))
         }
 
         fn default_device(&mut self) -> Option<RecoverDevice> {
@@ -1579,15 +1587,19 @@ mod tests {
     #[test]
     fn start_pause_resume_stop_write_both_tracks_and_a_complete_manifest() {
         let mut rig = rig();
+        let began = Instant::now();
         rig.engine.manual_start();
         assert!(matches!(rig.engine.state(), State::Recording { .. }));
         thread::sleep(Duration::from_millis(400));
+        let before_pause = Instant::now();
         rig.engine.handle(Event::Pause);
         assert_eq!(rig.engine.status().state, StateLabel::Paused);
         thread::sleep(Duration::from_millis(300));
         rig.engine.handle(Event::Resume);
+        let pause_wall_ms = before_pause.elapsed().as_millis() as u64;
         thread::sleep(Duration::from_millis(300));
         rig.engine.handle(Event::Stop);
+        let wall_ms = began.elapsed().as_millis() as u64;
 
         assert_eq!(rig.engine.state(), &State::Idle);
         let dir = only_folder(&rig.root);
@@ -1599,9 +1611,13 @@ mod tests {
         assert_eq!(m.tracks.len(), 2);
         assert_eq!(m.pauses.len(), 1);
         let paused = m.pauses[0].end_ms - m.pauses[0].start_ms;
-        // Wide windows: the machine-wide test gate runs under `nice`, which can stall a thread.
-        assert!((200..=1000).contains(&paused), "{:?}", m.pauses);
-        assert!((300..=2000).contains(&m.duration_ms), "{}", m.duration_ms);
+        // A stalled runner stretches a sleep and the manifest write inside Pause and Resume, so the
+        // pause has no fixed upper bound. The recorded pause lies inside the span the test itself
+        // measured around the two calls, and lasts at least the sleep between them.
+        assert!((200..=pause_wall_ms + 50).contains(&paused), "paused {paused} ms, test saw {pause_wall_ms} ms: {:?}", m.pauses);
+        // Recorded time is wall time minus the pause, whatever the stalls added to either.
+        assert!(m.duration_ms >= 300, "{}", m.duration_ms);
+        assert!(m.duration_ms + paused <= wall_ms + 100, "recorded {} ms + paused {paused} ms > wall {wall_ms} ms", m.duration_ms);
         assert_eq!(rig.stopped.lock().unwrap().len(), 1);
         assert!(rig.notes.all().contains(&Note::Started));
         cleanup(&rig);
@@ -2077,6 +2093,13 @@ mod tests {
         }
     }
 
+    /// Ticks until the mic has handed over `ms` more of tone. Waiting on the audio itself, not on
+    /// the clock: a slow runner starts a stream late, and a fixed sleep then records silence.
+    fn until_mic_delivers(rig: &mut Rig, mic: &MicHandle, ms: u64) {
+        let target = mic.delivered_ms() + ms;
+        until_ticking(rig, "the mic's audio", |_| mic.delivered_ms() >= target);
+    }
+
     fn is_back(n: &Note) -> bool {
         matches!(n, Note::MicBack { .. })
     }
@@ -2113,7 +2136,7 @@ mod tests {
         let mic = MicHandle::new("USB mic");
         let mut rig = rig_with(consented(), |f| f.mic = Some(mic.clone()));
         rig.engine.manual_start();
-        tick_for(&mut rig, 500);
+        until_mic_delivers(&mut rig, &mic, 500);
 
         mic.plug(None);
         mic.fail("device unplugged");
@@ -2124,7 +2147,7 @@ mod tests {
         mic.plug(Some("Headset"));
         until_ticking(&mut rig, "the back notice", |r| r.notes.all().iter().any(is_back));
         assert!(!rig.engine.status().mic_lost, "and goes when the mic is back");
-        tick_for(&mut rig, 500);
+        until_mic_delivers(&mut rig, &mic, 500);
         rig.engine.handle(Event::Stop);
 
         let dir = only_folder(&rig.root);
@@ -2143,7 +2166,9 @@ mod tests {
         let meeting_pcm = decode_parts(&track_parts(&dir, &m, TrackKind::Meeting));
         let near = |a: usize, b: usize| a.abs_diff(b) <= 4_800;
         assert!(near(mic_pcm.len(), meeting_pcm.len()), "{} vs {}", mic_pcm.len(), meeting_pcm.len());
-        assert!(rms(&mic_pcm, 100, gap.start_ms - 100) > 0.1, "the mic before the gap is sound");
+        // The mic had delivered 500 ms before it failed, so the 300 ms ending 100 ms before the gap
+        // is sound however late its first block came.
+        assert!(rms(&mic_pcm, gap.start_ms - 400, gap.start_ms - 100) > 0.1, "the mic before the gap is sound");
         assert!(rms(&mic_pcm, gap.start_ms + 150, gap.end_ms - 150) < 0.001, "the gap is silence");
         assert!(rms(&mic_pcm, gap.end_ms + 150, m.duration_ms - 100) > 0.1, "the mic after it is sound");
         assert!(rms(&meeting_pcm, gap.start_ms + 150, gap.end_ms - 150) > 0.1, "the meeting never stopped");
@@ -2722,6 +2747,7 @@ mod tests {
     #[test]
     fn live_hears_the_recording_on_the_files_clock_so_a_pause_is_cut_out_of_it_too() {
         let (mut rig, _, probe) = live_rig(Model::Hears, true);
+        let began = Instant::now();
         rig.engine.manual_start();
         thread::sleep(Duration::from_millis(1_000));
         rig.engine.handle(Event::Pause);
@@ -2729,11 +2755,19 @@ mod tests {
         rig.engine.handle(Event::Resume);
         thread::sleep(Duration::from_millis(1_000));
         rig.engine.handle(Event::Stop);
+        let wall_ms = began.elapsed().as_millis() as u64;
 
         let dir = only_folder(&rig.root);
         let recorded = read_manifest(&dir).duration_ms;
         let heard: u64 = probe.chunks.lock().unwrap().iter().map(|(start, end)| end - start).sum();
-        assert!((1_500..=3_000).contains(&recorded), "the 1.5 s pause is not in the recording: {recorded} ms");
+        // A stalled runner stretches the sleeps, so there is no fixed upper bound on `recorded`.
+        // The 1.5 s pause is cut out when recorded time is at least 1.5 s short of the wall time
+        // the test measured from start to stop (100 ms for rounding).
+        assert!(recorded >= 1_500, "recorded only {recorded} ms");
+        assert!(
+            recorded + 1_500 <= wall_ms + 100,
+            "the 1.5 s pause is not in the recording: {recorded} ms recorded of {wall_ms} ms wall"
+        );
         assert!(
             heard.abs_diff(recorded) <= 300,
             "live heard {heard} ms of a {recorded} ms recording: it must follow the file's clock, pauses cut out"

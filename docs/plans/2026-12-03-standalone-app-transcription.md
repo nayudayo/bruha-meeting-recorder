@@ -180,6 +180,7 @@ Speed labels show measured real-time factors only. Until a Mac and Windows measu
 | 11 | Mic failure and mic-switch recovery (added 2026-12-03; runs after Task 3, before Task 4) | done | 9f401a0 | 2026-12-04 |
 | 12 | In-app updates (added 2026-12-04) | done (release path verified by Opera on the v0.2.0 tag run) | a21c0ca | 2026-12-05 |
 | 13 | Fix two flaky CI tests (added 2026-12-05) | done | ef90b35 | 2026-12-05 |
+| 14 | Fix the engine test timing flakes (added 2026-12-05) | in review | - | 2026-12-05 |
 
 ## Task 1: Always mix after Stop; local library index
 **Repo:** recorder.
@@ -435,3 +436,15 @@ Fix MEDIUM and above through an sdd fix task, as before.
 Two earlier theories were measured and rejected: a CPU-starved accept thread (a `WaitNamedPipeW` readiness wait did not change the failure rate: 3 of 5 runs still failed) and a transient pipe-visibility delay.
 
 **Verification:** `host_binary` and the live test repeated in Docker; full `cargo test -p bruha-recorder` and `-p native-host`; CI build.yml run on the branch, Windows job repeated.
+
+## Task 14: Fix the engine test timing flakes (added 2026-12-05)
+
+**Added:** 2026-12-05 by hub dispatch. Three engine tests failed on slower CI runners (macOS runs 47401521051 and 47411890324, Windows run 47410413156).
+**Repo:** recorder. Test-only, no feature change, no tag work.
+**Files:** `app/src-tauri/src/engine.rs` (the `tests` module only), this plan.
+
+**Causes (no product bug; all three tests assumed the wall clock they sleep on is the clock the engine records on):**
+1. macOS, `a_mic_that_fails_and_returns_keeps_the_recording_complete_and_the_gap_is_silence`, `engine.rs:2146` "the mic before the gap is sound". The test ticked a fixed 500 ms, then failed the mic, then checked `rms(100 .. gap.start - 100)`. The aligner places each block at its `captured_at`, so a first block that arrives late leaves leading silence, and that window held mostly silence. Reproduced by delaying the fake mic's first block by 450 ms: 5 of 5 runs failed with the same message. Fix: the fake mic counts the tone it delivered; the test waits for 500 ms of delivered audio before failing the mic (and 500 ms after it returns), and checks the 300 ms ending 100 ms before the gap.
+2. Windows, `start_pause_resume_stop_write_both_tracks_and_a_complete_manifest` (`engine.rs:1603`, `[Pause { start_ms: 413, end_ms: 3269 }]` for a 300 ms sleep) and `live_hears_the_recording_on_the_files_clock...` (`engine.rs:2736`, 4320 ms recorded for 2 s of recording). `handle(Pause)` and `handle(Resume)` take their clock reading first and then rewrite the manifest (`rewrite_manifest`, a write plus `sync_all` plus rename). Any stall there or in a sleep, about 2.4 s on that runner, lands inside the pause window (Pause) or inside recorded time (Resume), and the tests had fixed absolute upper bounds (pause at most 1000 ms, recorded at most 3000 ms). The engine measured correctly: the pause is the real time between the two calls, and recorded time is wall time minus the pause. Reproduced by a 2.4 s stall in `rewrite_manifest`: 3 of 3 runs failed with `[Pause { start_ms: 404, end_ms: 3106 }]` and "4408 ms". The stall's own source on the Windows runner (most likely `sync_all` under parallel disk load) was not observed. Fix: assertions are relative to what the test itself measured. The pause lies between the sleep and the span measured around the two calls; recorded time plus the pause is at most the measured wall time; the live test requires recorded time at least 1.5 s short of the measured wall time.
+
+**Verification:** the three tests 20 of 20 under 48 CPU burners (Docker); with each injected stall the fixed tests pass 5 of 5; full `cargo test -p bruha-recorder`; CI build.yml on the branch.
