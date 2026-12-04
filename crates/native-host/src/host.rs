@@ -72,13 +72,20 @@ fn forward(link: &mut Option<Link>, payload: &[u8]) -> String {
         if link.is_none() {
             match Link::open() {
                 Ok(open) => *link = Some(open),
-                Err(_) => return REPLY_APP_NOT_RUNNING.to_string(),
+                Err(e) => {
+                    eprintln!("DIAG connect failed: {e:?}");
+                    return REPLY_APP_NOT_RUNNING.to_string();
+                }
             }
         }
         let attempt = link.as_mut().map(|l| l.send(payload));
         match attempt {
             Some(Ok(reply)) => return reply,
-            _ => *link = None,
+            Some(Err(e)) => {
+                eprintln!("DIAG send failed: {e:?}");
+                *link = None
+            }
+            None => *link = None,
         }
     }
     REPLY_APP_NOT_RUNNING.to_string()
@@ -86,7 +93,13 @@ fn forward(link: &mut Option<Link>, payload: &[u8]) -> String {
 
 /// Runs until Chrome closes its end of the pipe.
 pub fn run<R: Read, W: Write>(mut input: R, mut output: W) -> io::Result<()> {
-    let mut link = Link::open().ok();
+    let mut link = match Link::open() {
+        Ok(l) => Some(l),
+        Err(e) => {
+            eprintln!("DIAG startup connect failed: {e:?}");
+            None
+        }
+    };
     loop {
         let reply = match read_frame(&mut input)? {
             Inbound::Closed => return Ok(()),
