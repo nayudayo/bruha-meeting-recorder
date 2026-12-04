@@ -99,11 +99,24 @@ pub fn run<R: Read, W: Write>(mut input: R, mut output: W) -> io::Result<()> {
             let name = std::env::var(crate::socket::OVERRIDE_ENV).unwrap_or_default();
             let shown = if cfg!(windows) { format!(r"\\.\pipe\{name}") } else { name.clone() };
             eprintln!(
-                "DIAG startup connect failed: {e:?} env={name:?} pid={} exists={}",
+                "DIAG startup connect failed: {e:?} env={name:?} pid={} exists={} meta={:?}",
                 std::process::id(),
-                std::path::Path::new(&shown).exists()
+                std::path::Path::new(&shown).exists(),
+                std::fs::symlink_metadata(&shown).map(|m| (m.file_type(), m.len()))
             );
-            None
+            let mut again = None;
+            for i in 0..5 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                match Link::open() {
+                    Ok(l) => {
+                        eprintln!("DIAG retry {i} for {name} succeeded");
+                        again = Some(l);
+                        break;
+                    }
+                    Err(e2) => eprintln!("DIAG retry {i} for {name} failed: {e2:?}"),
+                }
+            }
+            again
         }
     };
     loop {
