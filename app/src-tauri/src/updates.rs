@@ -513,6 +513,12 @@ mod tests {
 
     // ---- the signature -----------------------------------------------------------------------
 
+    #[test]
+    fn the_signed_fixture_kept_its_bytes_in_this_checkout() {
+        // A checkout that turns LF into CRLF changes the bytes the signature covers (.gitattributes).
+        assert!(!ARTIFACT.contains(&b'\r'), "artifact.bin has CR bytes: check .gitattributes");
+    }
+
     fn tampered() -> Vec<u8> {
         let mut bytes = ARTIFACT.to_vec();
         bytes[10] ^= 0x01;

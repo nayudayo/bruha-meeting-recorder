@@ -1,0 +1,4 @@
+# The updater test fixture is byte-exact: its signature covers every byte. A Windows checkout with
+# core.autocrlf turns the LF in the text file into CRLF, the bytes change, and the signature check
+# fails (CI run 47383288150, test windows-latest). Keep these files as they are committed.
+app/src-tauri/tests/fixtures/updater/* -text
