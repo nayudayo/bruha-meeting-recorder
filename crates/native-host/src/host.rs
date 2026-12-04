@@ -106,7 +106,26 @@ pub fn run<R: Read, W: Write>(mut input: R, mut output: W) -> io::Result<()> {
                 "DIAG startup connect failed: {e:?} env={:?} started_us={t0} failed_us={t1}",
                 std::env::var(crate::socket::OVERRIDE_ENV)
             );
-            None
+            let mut again = None;
+            for i in 0..40 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                let t = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_micros());
+                match Link::open() {
+                    Ok(l) => {
+                        eprintln!("DIAG retry {i} succeeded at_us={t}");
+                        again = Some(l);
+                        break;
+                    }
+                    Err(e2) => {
+                        if i % 10 == 9 {
+                            eprintln!("DIAG retry {i} failed at_us={t}: {e2:?}");
+                        }
+                    }
+                }
+            }
+            again
         }
     };
     loop {
