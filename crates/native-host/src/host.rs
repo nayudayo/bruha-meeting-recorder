@@ -86,7 +86,27 @@ fn forward(link: &mut Option<Link>, payload: &[u8]) -> String {
 
 /// Runs until Chrome closes its end of the pipe.
 pub fn run<R: Read, W: Write>(mut input: R, mut output: W) -> io::Result<()> {
-    let mut link = Link::open().ok();
+    let mut link = match Link::open() {
+        Ok(l) => Some(l),
+        Err(e) => {
+            eprintln!("DIAG startup failed {e:?} name={:?}", crate::socket::endpoint());
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                let name = std::env::var(crate::socket::OVERRIDE_ENV).unwrap_or_default();
+                let path = format!(r"\\.\pipe\{name}");
+                let mut a = std::fs::OpenOptions::new();
+                a.read(true).write(true).share_mode(3).custom_flags(0x4000_0000);
+                let ra = a.open(&path);
+                eprintln!("DIAG probe overlapped+share3 right after: {:?}", ra.as_ref().map(|_| ()));
+                let rb = std::fs::OpenOptions::new().read(true).write(true).open(&path);
+                eprintln!("DIAG probe plain right after: {:?}", rb.as_ref().map(|_| ()));
+                let rc = Link::open();
+                eprintln!("DIAG interprocess again: {:?}", rc.as_ref().map(|_| ()));
+            }
+            None
+        }
+    };
     loop {
         let reply = match read_frame(&mut input)? {
             Inbound::Closed => return Ok(()),
