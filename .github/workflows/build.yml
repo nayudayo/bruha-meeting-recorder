@@ -1,6 +1,10 @@
 # Compile and unit-test the recorder crates on every OS the recorder ships on (plan Task 12, D7 A).
 # macOS and Windows have no local machine, so this run is the compile proof for their system-audio
 # backends. The `bundle` job builds the installers with the Chrome native host inside (Task 14).
+#
+# Pushing a tag `v<version>` (Task 12) also signs the updater artifacts and publishes one GitHub
+# Release for the tag: the installers, the signed updater artifacts and `latest.json`, which the
+# installed apps read to offer an update. See the README, Updates.
 name: build
 
 on:
@@ -90,6 +94,14 @@ jobs:
       - name: Test recorder-core, capture, transcribe, the CLI and the app
         run: cargo test -p recorder-core -p capture -p native-host -p transcribe -p recorder-cli -p bruha-recorder --features capture/mic,capture/system
 
+      # The window's own tests (they read sentences from the Rust source), and the release script
+      # that builds latest.json.
+      - name: Test the app window code and the release script
+        if: runner.os == 'Linux'
+        run: |
+          pnpm --filter app test
+          node --test --test-timeout=15000 scripts/release-feed.test.mjs
+
       # The advisory database is the same on every OS and the lockfile covers all of them, so one
       # leg audits. Warnings fail the job so a new "unmaintained" advisory is seen; the known ones
       # are listed with reasons in .cargo/audit.toml.
@@ -160,13 +172,27 @@ jobs:
           BRUHA_STORE_EXTENSION_ID: ${{ vars.BRUHA_STORE_EXTENSION_ID }}
         run: node scripts/build-host.mjs --target ${{ matrix.target }}
 
+      # `bundle.createUpdaterArtifacts` is on in tauri.conf.json, and a build that makes updater
+      # artifacts must sign them. A branch push has no signing key (only a tag build gets the two
+      # secrets, below), so it turns the updater artifacts off for this run only.
       - name: Build the installers
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         env:
           BRUHA_STORE_EXTENSION_ID: ${{ vars.BRUHA_STORE_EXTENSION_ID }}
+        run: pnpm --filter app tauri build --target ${{ matrix.target }} --config '{"bundle":{"createUpdaterArtifacts":false}}'
+
+      # A tag build: the same installers plus the signed updater artifacts. The key and its password
+      # are only in this step's environment and are never printed.
+      - name: Build and sign the installers and updater artifacts
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        env:
+          BRUHA_STORE_EXTENSION_ID: ${{ vars.BRUHA_STORE_EXTENSION_ID }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: pnpm --filter app tauri build --target ${{ matrix.target }}
 
       - name: List the bundles
-        run: find target/${{ matrix.target }}/release/bundle -type f \( -name '*.dmg' -o -name '*.msi' -o -name '*.exe' -o -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) -print
+        run: find target/${{ matrix.target }}/release/bundle -type f \( -name '*.dmg' -o -name '*.msi' -o -name '*.exe' -o -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.tar.gz' -o -name '*.sig' \) -print
 
       - uses: actions/upload-artifact@v4
         with:
@@ -176,9 +202,13 @@ jobs:
             target/${{ matrix.target }}/release/bundle/**/*.dmg
             target/${{ matrix.target }}/release/bundle/**/*.msi
             target/${{ matrix.target }}/release/bundle/nsis/*.exe
+            target/${{ matrix.target }}/release/bundle/nsis/*.exe.sig
             target/${{ matrix.target }}/release/bundle/**/*.deb
             target/${{ matrix.target }}/release/bundle/**/*.rpm
             target/${{ matrix.target }}/release/bundle/appimage/*.AppImage
+            target/${{ matrix.target }}/release/bundle/appimage/*.AppImage.sig
+            target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz
+            target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz.sig
 
       # The Chrome extension (Task 15) is plain JavaScript, so one leg builds and tests it.
       - name: Test the Chrome extension
@@ -210,3 +240,45 @@ jobs:
           path: |
             store/*.zip
             store/assets/
+
+  # One GitHub Release per tag `v<version>`: the installers, the signed updater artifacts (with their
+  # .sig) and latest.json. This is the only job that can write to the repository. It runs after
+  # every test and bundle leg is green, so a failed leg publishes nothing. latest.json is built by
+  # scripts/make-release-feed.mjs (tested in scripts/release-feed.test.mjs), not by a third-party
+  # action, so no outside code sees the build output or the token. It refuses a tag that is not
+  # v<version in tauri.conf.json>.
+  release:
+    name: release
+    needs: [test, bundle]
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installers-*
+          path: artifacts
+
+      - name: Prepare the release files
+        run: node scripts/make-release-feed.mjs --in artifacts --out release --tag "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=()
+          # A tag like v0.3.0-rc.1 is a pre-release: "latest" (what the apps read) skips it.
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Bruha Recorder ${GITHUB_REF_NAME#v}" \
+            --notes "Installers for macOS, Windows and Linux, plus the files the app uses to update itself. The installers are not code-signed, so each system warns once: see the Install section of the README." \
+            "${flags[@]}"

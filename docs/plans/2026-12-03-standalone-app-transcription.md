@@ -178,6 +178,7 @@ Speed labels show measured real-time factors only. Until a Mac and Windows measu
 | 9 | Chrome Web Store package and listing | done (Publishing, the privacy policy page and the store item ID are Nayu's; placeholders listed in `store/`) | 8f9270f | 2026-12-04 |
 | 10 | e2e, docs, CI installers, screenshots | code done; CI installers BLOCKED (GitHub billing, run 47192338945) | d8dcbb1 | 2026-12-04 |
 | 11 | Mic failure and mic-switch recovery (added 2026-12-03; runs after Task 3, before Task 4) | done | 9f401a0 | 2026-12-04 |
+| 12 | In-app updates (added 2026-12-04) | in review | | 2026-12-04 |
 
 ## Task 1: Always mix after Stop; local library index
 **Repo:** recorder.
@@ -384,4 +385,35 @@ Fix MEDIUM and above through an sdd fix task, as before.
 - No mic back before Stop. The recording completes with an open gap closed at Stop.
 - Notice dedupe: one notice per gap.
 - An old manifest with a mic-failure status is accepted by mix and upload.
+
+## Task 12: In-app updates (added 2026-12-04)
+
+**Added:** 2026-12-04 by hub dispatch. Nayu, verbatim: "auto updated on the app itself so that they won't have to redownload ... they can just click on a button to auto-update".
+**Repo:** recorder. UI task (`ui_task: true`).
+**Files:**
+- `app/src-tauri/src/updates.rs` (new), `lib.rs`, `Cargo.toml`, `tauri.conf.json`, `Cargo.lock`.
+- `app/src-tauri/tests/fixtures/updater/*` (new: a throwaway test key's public half, a signed fixture file and its signature; the secret half was deleted).
+- `app/{main.html}`, `app/src/{updates.ts (new), api.ts, services.ts, mock.ts, main.ts, dom.ts, sentences.ts, sentences.test.ts, window.css}`.
+- `scripts/{make-release-feed.mjs, lib/release-feed.mjs, release-feed.test.mjs}` (new), `.github/workflows/build.yml`.
+- `README.md`, `DESIGN.md`, this plan.
+
+**Behaviour:**
+1. The Tauri updater plugin (`tauri-plugin-updater` 2.14.1, pinned) with a Rust-side command set. The window gets no `updater:*` permission.
+2. Endpoint `https://github.com/nayudayo/bruha-meeting-recorder/releases/latest/download/latest.json`. The committed public key is in `tauri.conf.json`. `bundle.createUpdaterArtifacts` is `true`. Windows `installMode` is `passive`.
+3. The app checks once at launch, silently. The sidebar has a "Check for updates" row. A newer version shows "Update available (vX.Y.Z)" and an Update button. Nothing installs until the user presses it. The window shows progress, then the app restarts into the new version.
+4. No download-install or restart while a recording is running, paused or being saved. The button is off with "Finish the recording to update." The install command refuses too, before the download and again right before the install.
+5. Errors are one plain sentence. The raw error goes to the log.
+6. The dev mock (`app/src/mock.ts`) covers up to date, update available, downloading, recording blocks the update, and error.
+7. The release workflow, on a pushed tag `v*`: the `bundle` legs build and sign (the two repository secrets), a `release` job (the only one with `contents: write`) publishes one Release with the installers, the signed updater artifacts and `latest.json` (`darwin-aarch64` app.tar.gz, `windows-x86_64` NSIS setup .exe, `linux-x86_64` AppImage). `latest.json` is built by `scripts/make-release-feed.mjs`, not by `tauri-action`.
+8. Version 0.2.0 in `tauri.conf.json` and the app `Cargo.toml` (a test keeps them equal).
+9. README "Updates": how staff update, never during a recording, how to cut a release, and that the first install still shows the unsigned-app warning.
+
+**Must not:** auto-install without a click; update during a recording; generate a key or handle a secret beyond naming the two secrets in the workflow; push a `v*` tag; change bruhaOS.
+
+**Verification:**
+- Rust (Docker): the recording guard (refused while recording, paused or saving; no download started), a recording that starts mid-download stops the install, config sanity (public key is a well-formed minisign key, endpoint, `createUpdaterArtifacts`, version equals `Cargo.toml`, the window has no updater permission).
+- Signature: a file signed with a throwaway key verifies through the plugin's own `Update::download` and `Update::verify`; the same file with one byte changed is refused; the real public key refuses the throwaway signature.
+- Older build sees 0.2.0: a mock app at 0.1.0 checks a local HTTP feed serving a 0.2.0 `latest.json` and is offered 0.2.0; equal and older feeds offer nothing. No GitHub involved.
+- Window: every state rendered from the dev mock, light and dark, at 1100 and 800 wide (`ui-visual-review`, two rounds).
+- CI: build.yml green on the branch; no `v*` tag is pushed by this task.
 - Per-OS listener code compiles in CI on all three OSes. Runtime device switching on real hardware is UNVERIFIED-LIVE (Nayu).

@@ -12,6 +12,7 @@ pub mod recovery;
 pub mod settings;
 pub mod transcriber;
 pub mod tray;
+pub mod updates;
 pub mod uploader;
 pub mod window;
 
@@ -551,6 +552,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| open_front(app)))
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             get_settings,
             save_settings,
@@ -577,7 +579,10 @@ pub fn run() {
             window::record_stop,
             window::window_open_settings,
             window::transcript_get,
-            window::transcript_open
+            window::transcript_open,
+            updates::update_status,
+            updates::update_check,
+            updates::update_install
         ])
         .setup(|app| {
             #[cfg(target_os = "macos")]
@@ -678,6 +683,8 @@ pub fn run() {
             app.manage(tray_slot.clone());
             app.manage(models);
             app.manage(transcriber);
+            app.manage(updates::UpdateState::default());
+            updates::spawn_launch_check(handle.clone(), log.clone());
             spawn_refresh_loop(handle.clone(), shared.clone(), tray_slot);
             // The window reads recordings through the asset protocol, from the recordings folder only.
             let recordings_dir = lock(&shared).recordings_dir.clone();

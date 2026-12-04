@@ -13,6 +13,7 @@ import { formatClock } from "./format";
 import { stop as stopPlayer } from "./player";
 import { problemStore, recordStore, startServices } from "./services";
 import { byId, showMessage } from "./ui";
+import { mountUpdates } from "./updates";
 import { mountEngines } from "./views/engines";
 import { mountLibrary } from "./views/library";
 import { mountRecord } from "./views/record";
@@ -132,6 +133,8 @@ recordStore.subscribe((record) => {
 });
 
 problemStore.subscribe((text) => showMessage(byId("problem"), text));
+
+mountUpdates(byId("updates"));
 
 const settings = byId<HTMLButtonElement>("open-settings");
 settings.append(icon("sliders", 20), "Settings");

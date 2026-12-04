@@ -10,6 +10,12 @@
 //   ?rec=live|behind|paused|plain  start with a recording already running (plain: no live session)
 //   ?hold                    a download stops at 36% and waits for Cancel
 //   ?partial                 the 5-bit Medium model starts with 312 MB of an unfinished download
+//   ?update=none|available|found|downloading|check-error|install-error
+//                            none (default): up to date; available: the launch check found 0.2.0 and
+//                            Update runs a full install; found: only "Check for updates" finds it;
+//                            downloading: Update stops at 42% and waits; check-error: the check fails;
+//                            install-error: Update fails the security check. With ?rec=live the update
+//                            is refused with the app's recording sentence.
 
 import type {
   LibraryEntry,
@@ -22,15 +28,18 @@ import type {
   RecordView,
   TranscribeStatus,
   TranscriptView,
+  UpdateProgress,
+  UpdateView,
   Usage,
 } from "./api";
-import { MSG_NEEDS_MODEL } from "./sentences";
+import { MSG_NEEDS_MODEL, MSG_UPDATE_BUSY } from "./sentences";
 
 const params = new URLSearchParams(location.search);
 const SCENARIO = params.get("mock") ?? "list";
 const MODELS = params.get("models") ?? "ready";
 const REC = params.get("rec");
 const HOLD = params.has("hold");
+const UPDATE = params.get("update") ?? "none";
 
 const ROOT = "/home/nayu/Desktop/Meeting Recordings";
 const NEEDS_LIVE_MODEL =
@@ -590,6 +599,55 @@ function seedRecording(): void {
   }, 30);
 }
 
+// ---- updates ------------------------------------------------------------------------------------
+
+const UPDATE_CHECK_FAILED =
+  "The update server did not answer. Check your connection and try again.";
+const UPDATE_REFUSED =
+  "The update did not pass its security check, so it was not installed.";
+const UPDATE_TOTAL = 38_400_000;
+
+let updateKnown = ["available", "downloading", "install-error"].includes(
+  UPDATE,
+);
+let installing = false;
+
+function updateView(): UpdateView {
+  return {
+    current: "0.1.0",
+    available: updateKnown ? { version: "0.2.0" } : null,
+  };
+}
+
+async function updateInstall(): Promise<void> {
+  if (rec.state !== "idle") throw MSG_UPDATE_BUSY;
+  if (!updateKnown)
+    throw "There is no update to install. Check for updates first.";
+  if (installing) throw "An update is already installing.";
+  installing = true;
+  try {
+    const send = (progress: UpdateProgress) =>
+      emit("update-progress", progress);
+    const stopAt = UPDATE === "downloading" ? 0.42 : 1;
+    for (let done = 0; done < UPDATE_TOTAL * stopAt; ) {
+      await delay(120);
+      done = Math.min(UPDATE_TOTAL * stopAt, done + UPDATE_TOTAL / 24);
+      send({
+        phase: "downloading",
+        done: Math.round(done),
+        total: UPDATE_TOTAL,
+      });
+    }
+    if (UPDATE === "downloading") return await new Promise<never>(() => {});
+    if (UPDATE === "install-error") throw UPDATE_REFUSED;
+    send({ phase: "installing", done: UPDATE_TOTAL, total: UPDATE_TOTAL });
+    // The real app restarts here, so the call never returns.
+    await new Promise<never>(() => {});
+  } finally {
+    installing = false;
+  }
+}
+
 // ---- the commands -------------------------------------------------------------------------------
 
 function entryFor(folder: unknown): LibraryEntry {
@@ -769,6 +827,15 @@ export async function mockInvoke(
     }
     case "window_open_settings":
       return;
+    case "update_status":
+      return updateView();
+    case "update_check":
+      await delay(700);
+      if (UPDATE === "check-error") throw UPDATE_CHECK_FAILED;
+      if (UPDATE === "found") updateKnown = true;
+      return updateView();
+    case "update_install":
+      return updateInstall();
     default:
       throw `The dev mock has no command ${command}.`;
   }

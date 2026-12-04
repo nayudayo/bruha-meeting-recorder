@@ -108,3 +108,6 @@ export function recordAlertText(
 }
 
 export const MIC_LOST_TEXT = "Mic disconnected, still recording";
+
+/** The app's own sentence (`updates::BUSY_RECORDING`); `sentences.test.ts` keeps them equal. */
+export const MSG_UPDATE_BUSY = "Finish the recording to update.";

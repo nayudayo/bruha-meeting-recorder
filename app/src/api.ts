@@ -316,6 +316,28 @@ export const recordStop = () => call<RecordView>("record_stop");
 
 export const openSettingsWindow = () => call<void>("window_open_settings");
 
+/** A newer version the release feed announced (`updates::UpdateInfo`). */
+export interface UpdateInfo {
+  version: string;
+}
+
+/** The running version, and the newer one when a check found it (`updates::UpdateView`). */
+export interface UpdateView {
+  current: string;
+  available: UpdateInfo | null;
+}
+
+/** `update-progress` while an update downloads and installs (`updates::UpdateProgress`). */
+export interface UpdateProgress {
+  phase: "downloading" | "installing";
+  done: number;
+  total: number | null;
+}
+
+export const updateStatus = () => call<UpdateView>("update_status");
+export const updateCheck = () => call<UpdateView>("update_check");
+export const updateInstall = () => call<void>("update_install");
+
 /** The address `<audio>` plays a recording from: the asset protocol, limited to the recordings folder. */
 export function audioSrc(path: string): string {
   return insideTauri ? convertFileSrc(path) : mockAudioSrc(path);
@@ -331,7 +353,8 @@ if (!insideTauri && import.meta.env.DEV) {
 export type Stop = () => void;
 
 /** Listens to one of the app's events (`model-progress`, `model-finished`, `transcribe_status`,
- * `live_segment`, `live_status`). Returns the call that stops listening. */
+ * `live_segment`, `live_status`, `update-found`, `update-progress`). Returns the call that stops
+ * listening. */
 export async function onEvent<T>(
   name: string,
   handler: (payload: T) => void,

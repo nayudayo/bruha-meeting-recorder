@@ -1,6 +1,6 @@
 [package]
 name = "bruha-recorder"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -15,6 +15,13 @@ path = "src/main.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+
+# Tests only (updates.rs): a mock app with the updater plugin, and the decoders that check the
+# committed public key is a well-formed minisign key.
+[dev-dependencies]
+base64 = "=0.23.1"
+minisign-verify = "=0.3.0"
+tauri = { version = "=2.13.0", features = ["test"] }
 
 [dependencies]
 capture = { workspace = true, features = ["mic", "system"] }
@@ -34,6 +41,8 @@ sha2 = "0.11"
 tauri = { version = "=2.13.0", features = ["tray-icon", "image-png", "protocol-asset"] }
 tauri-plugin-notification = "=2.8.1"
 tauri-plugin-single-instance = "=2.5.5"
+# In-app updates (Task 12): checks the release feed, verifies the minisign signature, installs.
+tauri-plugin-updater = "=2.14.1"
 thiserror.workspace = true
 # The live transcript: chunker, mixer and the loaded whisper.cpp model (Task 4).
 transcribe.workspace = true

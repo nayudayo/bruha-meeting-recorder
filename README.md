@@ -12,7 +12,7 @@ The bruhaOS side (Recordings page, recorder keys, upload API) lives in the bruha
 
 ## Build
 
-The installers come from GitHub Actions, not from your machine. The repo is private: https://github.com/nayudayo/bruha-meeting-recorder
+The installers come from GitHub Actions, not from your machine. The repo is public (the app's updater reads a file from its Releases page, which must open without a login): https://github.com/nayudayo/bruha-meeting-recorder
 
 Every push runs `.github/workflows/build.yml`. It has two jobs, `test` and `bundle`, and each runs on macos-15, windows-latest and ubuntu-22.04. That's six jobs. The `test` job builds whisper.cpp with `GGML_NATIVE=OFF`, so the code runs on older CPUs too. It tests `recorder-core`, `capture`, `native-host`, `transcribe`, `recorder-cli` and the app crate `bruha-recorder` (the window, tray, transcriber and live modules). When the six jobs are green, the run has these artifacts:
 
@@ -23,6 +23,8 @@ Every push runs `.github/workflows/build.yml`. It has two jobs, `test` and `bund
 | `installers-ubuntu-22.04`   | `.deb`, `.rpm` and an `.AppImage`                                                  |
 | `chrome-extension`          | the built extension (the `extension/dist` folder)                                  |
 | `chrome-web-store`          | the store zip (`store/bruha-recorder-extension-<version>.zip`) and `store/assets/` |
+
+A push of a tag `v<version>` adds a third job, `release`, that publishes one GitHub Release with the installers and the files the app updates itself from. See Updates. Branch pushes have no signing key, so they build with the updater artifacts turned off.
 
 If GitHub refuses every job before it starts, the cause is the account's billing, not the code. Fix the billing, then re-run the workflow.
 
@@ -78,6 +80,37 @@ The app writes the Chrome native host manifest every time it starts, so there's 
 
 After the first launch, restart Chrome. Chrome only reads host manifests when it starts.
 
+## Updates
+
+**For staff.** You download an installer once. After that the app updates itself.
+
+- The app checks when it starts. If a newer version is out, the sidebar shows "Update available (v0.2.0)" and an Update button.
+- Press Update. The app downloads the new version, shows the progress, installs it and restarts.
+- "Check for updates" in the sidebar asks again whenever you like. It says "Up to date" when there is nothing new.
+- Nothing downloads or installs until you press Update. The check at start-up is silent: no message when you are up to date or offline.
+- If a check fails, the app says so in one sentence, for example "The update server did not answer. Check your connection and try again."
+
+**Never during a recording.** While a recording runs, is paused or is being saved, the Update button is off and says "Finish the recording to update." The app also refuses the install itself, so a recording cannot be cut by an update. Stop the recording, then press Update.
+
+**Which installs update themselves.** The macOS `.dmg`, the Windows `.exe` (the NSIS setup) and the Linux AppImage. If you installed the `.msi`, `.deb` or `.rpm`, take the new installer from the Releases page instead. An update replaces the app, and an unsigned app has no stable identity, so a Mac asks for the permissions again after an update (see Install).
+
+**The warning on the first install stays.** An update is checked against a public key built into the app, and an update that fails the check is thrown away. That proves the update came from us. It is not code signing by Apple or Microsoft, so macOS and Windows still warn once when you first install the app (see Install).
+
+**How to cut a release.**
+
+1. Pick the next number. Change `version` in `app/src-tauri/tauri.conf.json` and in `app/src-tauri/Cargo.toml` to it (a test fails if they differ). Commit both, with the `Cargo.lock` line that follows, and push.
+2. Wait for the build to go green on that commit.
+3. Tag it and push the tag. The tag is `v` plus the number, for example `git tag v0.2.1` then `git push origin v0.2.1`. The release job stops if the tag and `tauri.conf.json` disagree.
+4. The workflow tests, builds the three installers, signs the updater files, and publishes one Release with the installers, the signed update files and `latest.json`. Apps pick it up the next time they start or check.
+
+A tag like `v0.3.0-rc.1` publishes a pre-release. The apps ignore pre-releases, because the update address points at the latest full release.
+
+**How `latest.json` is made.** `scripts/make-release-feed.mjs` builds it from the three `bundle` jobs' output (`scripts/lib/release-feed.mjs`, tested in `scripts/release-feed.test.mjs`). It has `darwin-aarch64` (the `.app.tar.gz`), `windows-x86_64` (the NSIS `.exe`) and `linux-x86_64` (the AppImage), each with its signature and its download address on that Release. It stops if a file is missing or there twice, if a `.sig` is missing, or if a signature was made for another version.
+
+**The signing key.** The public key is in `tauri.conf.json`. The private key and its password are the repository secrets `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Only the tag build gets them. Keep a backup outside the repo. If the key is lost, no installed app accepts an update again, and everyone has to install by hand once, from a build with a new public key.
+
+**Tests.** `scripts/docker-run.sh -- cargo test -p bruha-recorder --lib updates` runs the update tests: the install refusal while a recording runs, a local release feed offering 0.2.0 to a 0.1.0 app, and a signed download that verifies while the same file with one byte changed does not. `node --test scripts/release-feed.test.mjs` tests the release script.
+
 ## First run
 
 The first time the app opens, you get one window, "Before you record".
@@ -105,6 +138,8 @@ The tray menu has "Open Bruha Recorder". It opens the main window, which has thr
 - **Record:** Start, Pause and Stop, a title box, the elapsed time, and the live transcript toggle with its panel. Recording from here is the same recording the tray starts.
 - **Engines:** the model list. Each card shows size, what it is for, license, Tagalog word error rate and measured speed, with Download, Cancel, Delete and Set default.
 - **Transcript:** opens from a Library row. It lists the segments with times and speaker names, with Copy and Open file.
+
+The sidebar also holds "Check for updates" and, when a newer version is out, the Update button (see Updates).
 
 The app shows in the Dock and Cmd-Tab on a Mac, and in the taskbar on Windows and Linux while the window is open. The tray icon stays too.
 
@@ -371,6 +406,7 @@ Before you hand a build to anyone:
 3. `pnpm audit` has nothing open.
 4. The bruhaOS side is live. The hub applies migration 0032 first. That's the revised file with `recording_files.pending_since`, on `feat/1175-recordings` at `bfa48d1` or newer. Then it applies migration 0034 (the `mixed` kind) from `feat/1175-mixed-recording`, after Nayu's yes, before that branch is deployed. Then it applies migration 0035 (the `transcript` kind) from `feat/1188-recording-transcripts` before that branch is deployed. Then the operator creates the private `meeting-recordings` bucket: 50 MB limit, allowed types `audio/ogg`, `text/vtt`, `application/x-ndjson` and `application/json`. That needs Nayu's yes. `RECORDINGS_UPLOADS` defaults to on.
 5. The installers are unsigned, so the release note says so and links the Install section.
+6. To ship, tag the commit (see Updates). The release job publishes the Release and `latest.json`.
 
 ## Known limits
 
@@ -378,5 +414,7 @@ We haven't seen these work yet. The live check covers them, and until it does th
 
 - Live audio capture on Windows, and the named pipe's access check with a second Windows user.
 - A real run of the AppImage.
+- A real update from one published release to the next, on each OS, including the restart afterwards. The tests cover the check, the signature and the recording guard against a local feed. They do not install an app.
+- Whether a tag build's signatures carry the version (the release script warns when they do not).
 - Meet's real page structure. The extension's selectors are tested against synthetic fixtures (`extension/fixtures/*-synthetic.html`) until real pages are saved.
 - What Storage says when a signed upload link is used more than 2 hours after it was made.

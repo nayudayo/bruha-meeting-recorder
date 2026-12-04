@@ -132,6 +132,60 @@ html[data-frame="main"] body {
   text-align: left;
 }
 
+/* ---- updates: a row to check, and a card when a newer version is out ---- */
+
+.upd {
+  display: grid;
+  gap: 6px;
+}
+
+.upd:empty {
+  display: none;
+}
+
+.side-btn[aria-busy="true"] {
+  cursor: progress;
+}
+
+.side-btn[aria-busy="true"]::after {
+  content: "";
+  width: 0.9em;
+  height: 0.9em;
+  margin-left: auto;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: spin 800ms linear infinite;
+}
+
+.side-btn[aria-disabled="true"] {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.side-btn[aria-busy="true"][aria-disabled="true"] {
+  cursor: progress;
+  opacity: 1;
+}
+
+.upd-card {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  background: var(--paper);
+}
+
+.upd-title {
+  font: 600 var(--fs-sm) / 1.35 var(--body);
+  color: var(--ink);
+}
+
+.upd-note {
+  padding: 0 12px;
+}
+
 .pill-title {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -471,6 +525,11 @@ h1:focus {
   height: 100%;
   border-radius: var(--r-full);
   background: var(--ink);
+}
+
+/* The update card is 168px wide: its bar fills it. */
+.upd-card .bar {
+  width: 100%;
 }
 
 .seek {

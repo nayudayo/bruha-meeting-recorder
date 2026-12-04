@@ -1,0 +1,2 @@
+Bruha Recorder 0.2.0 update fixture. This file stands in for an app.tar.gz in the updater tests.
+The tests change one byte of it and expect the signature check to refuse it.

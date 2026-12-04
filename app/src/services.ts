@@ -18,6 +18,11 @@ import {
   recordStatus,
   type TranscribeStatus,
   transcribeState,
+  type UpdateProgress,
+  type UpdateView,
+  updateCheck,
+  updateInstall,
+  updateStatus,
 } from "./api";
 import { createStore } from "./store";
 
@@ -73,6 +78,100 @@ export const libraryVersion = createStore(0);
 export const savedStore = createStore<LibraryEntry | null>(null);
 /** Set when the app cannot be reached; the shell shows it above the view. */
 export const problemStore = createStore<string | null>(null);
+
+/** Where the app's own updates stand. The app decides whether an update may install. */
+export interface UpdateUi {
+  /** The running version, once the app has said it. */
+  current: string | null;
+  phase: "idle" | "checking" | "current" | "available" | "installing";
+  /** The newer version, while `phase` is `available` or `installing`. */
+  version: string | null;
+  progress: UpdateProgress | null;
+  error: string | null;
+}
+
+export const updateStore = createStore<UpdateUi>({
+  current: null,
+  phase: "idle",
+  version: null,
+  progress: null,
+  error: null,
+});
+
+function applyUpdateView(view: UpdateView, checked: boolean): void {
+  updateStore.update((s) => ({
+    ...s,
+    current: view.current,
+    phase: view.available ? "available" : checked ? "current" : "idle",
+    version: view.available?.version ?? null,
+    progress: null,
+    error: null,
+  }));
+}
+
+/** What the launch check already found, asked of the app without a request to the server. */
+export async function loadUpdateStatus(): Promise<void> {
+  try {
+    applyUpdateView(await updateStatus(), false);
+  } catch (error) {
+    updateStore.update((s) => ({ ...s, error: messageOf(error) }));
+  }
+}
+
+/** "Check for updates". An error stays in the store as one sentence. */
+export async function checkForUpdates(): Promise<void> {
+  if (updateStore.get().phase === "checking") return;
+  const before = updateStore.get().phase;
+  updateStore.update((s) => ({ ...s, phase: "checking", error: null }));
+  try {
+    applyUpdateView(await updateCheck(), true);
+  } catch (error) {
+    updateStore.update((s) => ({
+      ...s,
+      phase: before === "available" ? "available" : "idle",
+      error: messageOf(error),
+    }));
+  }
+}
+
+/** "Update". The app refuses while a recording runs; its sentence comes back as the error. */
+export async function installUpdate(): Promise<void> {
+  const { phase } = updateStore.get();
+  if (phase !== "available") return;
+  updateStore.update((s) => ({
+    ...s,
+    phase: "installing",
+    progress: { phase: "downloading", done: 0, total: null },
+    error: null,
+  }));
+  try {
+    await updateInstall();
+  } catch (error) {
+    updateStore.update((s) => ({
+      ...s,
+      phase: "available",
+      progress: null,
+      error: messageOf(error),
+    }));
+  }
+}
+
+function onUpdateFound(info: { version: string }): void {
+  const { phase } = updateStore.get();
+  if (phase === "installing") return;
+  updateStore.update((s) => ({
+    ...s,
+    phase: "available",
+    version: info.version,
+    error: null,
+  }));
+}
+
+function onUpdateProgress(progress: UpdateProgress): void {
+  updateStore.update((s) =>
+    s.phase === "installing" ? { ...s, progress } : s,
+  );
+}
 
 const bump = (store: { update(f: (n: number) => number): void }) =>
   store.update((n) => n + 1);
@@ -230,7 +329,10 @@ export async function startServices(): Promise<void> {
     onEvent<TranscribeStatus>("transcribe_status", onTranscribe),
     onEvent<LiveSegment>("live_segment", onLiveSegment),
     onEvent<LiveStatus>("live_status", onLiveStatus),
+    onEvent<{ version: string }>("update-found", onUpdateFound),
+    onEvent<UpdateProgress>("update-progress", onUpdateProgress),
   ]);
+  void loadUpdateStatus();
   try {
     const [record, jobs] = await Promise.all([
       recordStatus(),

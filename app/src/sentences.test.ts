@@ -6,6 +6,7 @@ import {
   MSG_NEEDS_MODEL,
   MSG_TRANSCRIPT_LOCAL,
   MSG_TRANSCRIPT_WAITING,
+  MSG_UPDATE_BUSY,
   recordingUploadLine,
   rowStatus,
   transcriptUploadLine,
@@ -36,6 +37,12 @@ test("the needs-a-model sentence is the transcriber's", () => {
   const source = rust("app/src-tauri/src/transcriber.rs");
   const match = /const NEEDS_MODEL: &str = "([^"]*)"/.exec(source);
   assert.equal(MSG_NEEDS_MODEL, match?.[1]);
+});
+
+test("the update-blocked sentence is the one the app's install command gives", () => {
+  const source = rust("app/src-tauri/src/updates.rs");
+  const match = /const BUSY_RECORDING: &str = "([^"]*)"/.exec(source);
+  assert.equal(MSG_UPDATE_BUSY, match?.[1]);
 });
 
 test("the sentence for a finished job is the one the app writes under the transcript", () => {

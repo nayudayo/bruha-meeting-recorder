@@ -85,6 +85,8 @@ const ICONS = {
   stop: '<rect width="18" height="18" x="3" y="3" rx="2"/>',
   file: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/>',
   x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+  refresh:
+    '<path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/>',
 } as const;
 
 export type IconName = keyof typeof ICONS;
