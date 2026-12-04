@@ -179,6 +179,7 @@ Speed labels show measured real-time factors only. Until a Mac and Windows measu
 | 10 | e2e, docs, CI installers, screenshots | code done; CI installers BLOCKED (GitHub billing, run 47192338945) | d8dcbb1 | 2026-12-04 |
 | 11 | Mic failure and mic-switch recovery (added 2026-12-03; runs after Task 3, before Task 4) | done | 9f401a0 | 2026-12-04 |
 | 12 | In-app updates (added 2026-12-04) | done (release path verified by Opera on the v0.2.0 tag run) | a21c0ca | 2026-12-05 |
+| 13 | Fix two flaky CI tests (added 2026-12-05) | in review | pending | 2026-12-05 |
 
 ## Task 1: Always mix after Stop; local library index
 **Repo:** recorder.
@@ -420,3 +421,17 @@ Fix MEDIUM and above through an sdd fix task, as before.
 - CI: build.yml green on the branch; no `v*` tag is pushed by this task.
 
 **Known limit (accepted in review):** the second recording check and the install are not one atomic step, so a recording that starts in the few milliseconds between them is not stopped.
+
+## Task 13: Fix two flaky CI tests (added 2026-12-05)
+
+**Added:** 2026-12-05 by hub dispatch. Two tests failed on CI runs of the v0.2.0 tag and passed on rerun.
+**Repo:** recorder. Test-only, no feature change, no tag work.
+**Files:** `app/src-tauri/src/live.rs`, `crates/native-host/tests/host_binary.rs`, `crates/native-host/Cargo.toml`, this plan.
+
+**Causes (both confirmed by observation, not by reading):**
+1. `live::tests::finish_with_a_busy_model_saves_what_is_ready_cancels_the_model_and_lets_it_go` failed on Windows at `remove_dir_all` (os error 145, directory not empty). `LiveSession::finish` gives up on a busy model, sets `abandoned` and writes the draft itself. The abandoned recognizer thread then ended its loop, dropped the model and ran `inner.write_vtt()` anyway, a second temp-file-then-rename write into the folder the test was deleting. It was also a product bug: a late write could bring back a draft the engine had removed. Fix: `run_recognizer` writes nothing once `abandoned` is set. The test parks the thread in the model's `Drop`, deletes the draft, lets the thread go, waits until both session threads have ended (the test becomes the only owner of `events`), and asserts the draft did not come back. Without the fix it fails 3 of 3 runs.
+2. `crates/native-host/tests/host_binary.rs` (`a_framed_message_reaches_the_socket...`, `an_oversized_frame_is_refused...`, `a_message_with_a_line_break_is_refused`) failed on Windows with `app_not_running`. Each test already has its own pipe name, and the listener is bound before the host is spawned. On Windows a named pipe refuses a client until its server thread is inside `accept` (`ConnectNamedPipe`): the connect fails with "file not found" and is not queued. The fake app's accept thread was brand new and, on a busy runner at process start, took 16 ms or more to get there, so the host connected first. Measured on CI: the host's connect failed at +16 ms while a plain `CreateFile` on the same pipe 150 us later succeeded and the fake app accepted it. Fix: `fake_app` returns only after `WaitNamedPipeW` reports a waiting server (it takes no connection), so the host always finds one.
+
+**Not explained:** `host_binary` also failed twice on Ubuntu with the same symptom (`connect` ENOENT on a socket file that exists). It did not reproduce in 70 Docker runs, 96 stressed iterations on CI, or 200 looped runs on a CI Ubuntu runner. The Windows fix does not apply there (a Unix socket queues a connect in the kernel). See the completion report.
+
+**Verification:** `host_binary` and the live test repeated in Docker; full `cargo test -p bruha-recorder` and `-p native-host`; CI build.yml run on the branch.

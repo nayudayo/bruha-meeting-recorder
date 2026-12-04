@@ -94,21 +94,6 @@ jobs:
       - name: Test recorder-core, capture, transcribe, the CLI and the app
         run: cargo test -p recorder-core -p capture -p native-host -p transcribe -p recorder-cli -p bruha-recorder --features capture/mic,capture/system
 
-      - name: TEMP loop host_binary
-        if: always() && runner.os == 'Linux'
-        run: |
-          bin=$(cargo test -p native-host --test host_binary --no-run --message-format=json | jq -r 'select(.executable != null and .target.name == "host_binary") | .executable' | head -1)
-          echo "bin=$bin"
-          fails=0
-          for i in $(seq 1 200); do
-            if ! "$bin" --skip zz_stress > /tmp/loop.out 2>&1; then
-              fails=$((fails + 1))
-              echo "--- iteration $i failed"
-              grep -E "DIAG (startup|retry [0-3] |listening|spawning)|panicked" /tmp/loop.out | head -24
-            fi
-          done
-          echo "LOOP fails=$fails of 200"
-
       # The window's own tests (they read sentences from the Rust source), and the release script
       # that builds latest.json.
       - name: Test the app window code and the release script

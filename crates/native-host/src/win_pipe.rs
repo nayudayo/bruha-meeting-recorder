@@ -34,24 +34,17 @@ pub fn current_user_sddl() -> io::Result<String> {
 
 /// Refuses a stream whose server process runs as a different user than this process.
 pub fn verify_server_is_same_user(stream: &Stream) -> io::Result<()> {
-    let creds = stream.peer_creds().map_err(|e| {
-        eprintln!("DIAG verify step=peer_creds {e:?}");
-        e
-    })?;
-    let pid = creds
+    let pid = stream
+        .peer_creds()?
         .pid()
         .ok_or_else(|| io::Error::other("the pipe server's process id is not known"))?;
     let server = user_sid_of_process(pid).map_err(|e| {
-        eprintln!("DIAG verify step=server_sid pid={pid} {e:?}");
         io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("could not read the user of the pipe server (process {pid}): {e}"),
         )
     })?;
-    let me = current_process_user_sid().map_err(|e| {
-        eprintln!("DIAG verify step=current_sid {e:?}");
-        e
-    })?;
+    let me = current_process_user_sid()?;
     if server == me {
         Ok(())
     } else {

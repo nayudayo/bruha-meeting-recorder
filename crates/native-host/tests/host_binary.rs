@@ -22,14 +22,6 @@ fn socket_path(tag: &str) -> String {
     }
 }
 
-fn diag(line: String) {
-    let _ = writeln!(std::io::stderr(), "{line}");
-}
-
-fn now_us() -> u128 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros())
-}
-
 struct Host {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -38,7 +30,6 @@ struct Host {
 
 impl Host {
     fn spawn(socket: &str) -> Self {
-        diag(format!("DIAG spawning host for {socket} at_us={}", now_us()));
         let mut child = Command::new(env!("CARGO_BIN_EXE_bruha-recorder-host"))
             .env(OVERRIDE_ENV, socket)
             .stdin(Stdio::piped())
@@ -80,16 +71,43 @@ fn write_frame_raw(out: &mut impl Write, payload: &[u8]) {
     out.flush().unwrap();
 }
 
-/// A one-connection app stand-in: acknowledges every line, reports each line and the close.
+/// Waits until a client can connect to the endpoint `socket`.
+///
+/// A Windows named pipe refuses clients until its server is inside `accept`: the instance exists
+/// from the moment the listener is created, but a connect before the accept thread has called
+/// `ConnectNamedPipe` fails with "file not found" and is not queued. A thread that has just been
+/// spawned can take tens of milliseconds to get there on a busy runner, which is long enough for
+/// a host spawned right after to connect first and answer `app_not_running` (CI run 47390267434).
+/// `WaitNamedPipeW` answers true once an instance is waiting for a client and takes none, so the
+/// one connection stays for the host. A Unix socket queues a connect in the kernel, so it needs no
+/// wait.
+#[cfg(windows)]
+fn wait_until_connectable(socket: &str) {
+    use std::time::Instant;
+
+    use widestring::U16CString;
+    use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+
+    let path = U16CString::from_str(format!(r"\\.\pipe\{socket}")).expect("a pipe name has no NUL");
+    let deadline = Instant::now() + WAIT;
+    // SAFETY: `path` is a NUL-terminated UTF-16 string that outlives the call, which only reads it.
+    while unsafe { WaitNamedPipeW(path.as_ptr(), 1) } == 0 {
+        assert!(Instant::now() < deadline, "no server ever waited on the pipe {socket}");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[cfg(not(windows))]
+fn wait_until_connectable(_socket: &str) {}
+
+/// A one-connection app stand-in: acknowledges every line, reports each line and the close. It
+/// returns once the endpoint can take a connection, so a host spawned after it always finds it.
 fn fake_app(path: &str) -> (Receiver<Option<String>>, thread::JoinHandle<()>) {
     let _ = std::fs::remove_file(path);
     let listener = listen_custom(path).expect("listener");
-    diag(format!("DIAG listening {path} at_us={}", now_us()));
     let (tx, rx) = channel();
     let handle = thread::spawn(move || {
-        diag(format!("DIAG accepting at_us={}", now_us()));
         let stream = listener.accept().expect("a host connects");
-        diag(format!("DIAG accepted at_us={}", now_us()));
         let mut reader = BufReader::new(stream);
         loop {
             let mut line = String::new();
@@ -103,6 +121,7 @@ fn fake_app(path: &str) -> (Receiver<Option<String>>, thread::JoinHandle<()>) {
             writer.flush().unwrap();
         }
     });
+    wait_until_connectable(path);
     (rx, handle)
 }
 
@@ -162,36 +181,6 @@ fn a_message_with_a_line_break_is_refused() {
     assert_eq!(lines.recv_timeout(WAIT).unwrap(), None);
     app.join().unwrap();
     let _ = std::fs::remove_file(&path);
-}
-
-#[test]
-fn zz_stress_connect_under_load() {
-    let workers: Vec<_> = (0..8)
-        .map(|t| {
-            thread::spawn(move || {
-                let mut bad = 0;
-                for i in 0..12 {
-                    let path = socket_path(&format!("s{t}x{i}"));
-                    let (lines, app) = fake_app(&path);
-                    let mut host = Host::spawn(&path);
-                    let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        host.call(br#"{"v":1}"#)
-                    }));
-                    if reply.as_deref().ok() != Some(r#"{"ok":true}"#) {
-                        bad += 1;
-                    }
-                    let _ = host.close_and_wait();
-                    let _ = lines.recv_timeout(Duration::from_secs(2));
-                    drop(host);
-                    let _ = std::fs::remove_file(&path);
-                    let _ = app;
-                }
-                bad
-            })
-        })
-        .collect();
-    let bad: i32 = workers.into_iter().map(|w| w.join().unwrap()).sum();
-    diag(format!("DIAG STRESS bad replies = {bad} of 96"));
 }
 
 /// Unix only: Windows resolves the profile folders by API, not by `HOME`, and `--install` also

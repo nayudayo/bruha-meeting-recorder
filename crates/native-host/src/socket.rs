@@ -150,15 +150,9 @@ pub fn pipe_sddl(user_sid: &str) -> String {
 /// Host side: opens a connection to the running app. On Windows it also checks that the pipe's
 /// server runs as this user, before the caller sends anything (see `win_pipe`).
 pub fn connect() -> io::Result<Stream> {
-    let stream = Stream::connect(endpoint()?).map_err(|e| {
-        eprintln!("DIAG stage=connect {e:?}");
-        e
-    })?;
+    let stream = Stream::connect(endpoint()?)?;
     #[cfg(windows)]
-    crate::win_pipe::verify_server_is_same_user(&stream).map_err(|e| {
-        eprintln!("DIAG stage=verify {e:?}");
-        e
-    })?;
+    crate::win_pipe::verify_server_is_same_user(&stream)?;
     Ok(stream)
 }
 

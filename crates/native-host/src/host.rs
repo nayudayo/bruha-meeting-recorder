@@ -72,20 +72,13 @@ fn forward(link: &mut Option<Link>, payload: &[u8]) -> String {
         if link.is_none() {
             match Link::open() {
                 Ok(open) => *link = Some(open),
-                Err(e) => {
-                    eprintln!("DIAG connect failed: {e:?}");
-                    return REPLY_APP_NOT_RUNNING.to_string();
-                }
+                Err(_) => return REPLY_APP_NOT_RUNNING.to_string(),
             }
         }
         let attempt = link.as_mut().map(|l| l.send(payload));
         match attempt {
             Some(Ok(reply)) => return reply,
-            Some(Err(e)) => {
-                eprintln!("DIAG send failed: {e:?}");
-                *link = None
-            }
-            None => *link = None,
+            _ => *link = None,
         }
     }
     REPLY_APP_NOT_RUNNING.to_string()
@@ -93,69 +86,7 @@ fn forward(link: &mut Option<Link>, payload: &[u8]) -> String {
 
 /// Runs until Chrome closes its end of the pipe.
 pub fn run<R: Read, W: Write>(mut input: R, mut output: W) -> io::Result<()> {
-    let t0 = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_micros());
-    let mut link = match Link::open() {
-        Ok(l) => {
-            eprintln!(
-                "DIAG startup connect ok env={:?} started_us={t0}",
-                std::env::var(crate::socket::OVERRIDE_ENV)
-            );
-            Some(l)
-        }
-        Err(e) => {
-            let t1 = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_micros());
-            eprintln!(
-                "DIAG startup connect failed: {e:?} env={:?} started_us={t0} failed_us={t1}",
-                std::env::var(crate::socket::OVERRIDE_ENV)
-            );
-            let mut again = None;
-            for i in 0..60 {
-                let t = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_micros());
-                match Link::open() {
-                    Ok(l) => {
-                        eprintln!(
-                            "DIAG retry {i} interprocess ok at_us={t} env={:?}",
-                            std::env::var(crate::socket::OVERRIDE_ENV)
-                        );
-                        again = Some(l);
-                        break;
-                    }
-                    Err(e2) => {
-                        if i < 8 || i % 10 == 9 {
-                            eprintln!("DIAG retry {i} interprocess failed at_us={t}: {e2:?}");
-                        }
-                        #[cfg(unix)]
-                        if i < 8 {
-                            let name = std::env::var(crate::socket::OVERRIDE_ENV).unwrap_or_default();
-                            let s = std::os::unix::net::UnixStream::connect(&name);
-                            eprintln!("DIAG retry {i} std unix connect right after: {:?}", s.as_ref().map(|_| ()));
-                            if s.is_ok() {
-                                break;
-                            }
-                        }
-                        #[cfg(windows)]
-                        if i < 8 {
-                            let name = std::env::var(crate::socket::OVERRIDE_ENV).unwrap_or_default();
-                            let path = format!(r"\\.\pipe\{name}");
-                            let rw = std::fs::OpenOptions::new().read(true).write(true).open(&path);
-                            eprintln!("DIAG retry {i} std open right after: {:?}", rw.as_ref().map(|_| ()));
-                            if rw.is_ok() {
-                                break;
-                            }
-                        }
-                    }
-                }
-                std::thread::sleep(std::time::Duration::from_millis(if i < 20 { 5 } else { 50 }));
-            }
-            again
-        }
-    };
+    let mut link = Link::open().ok();
     loop {
         let reply = match read_frame(&mut input)? {
             Inbound::Closed => return Ok(()),
