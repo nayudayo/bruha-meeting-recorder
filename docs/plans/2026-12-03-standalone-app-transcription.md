@@ -385,6 +385,7 @@ Fix MEDIUM and above through an sdd fix task, as before.
 - No mic back before Stop. The recording completes with an open gap closed at Stop.
 - Notice dedupe: one notice per gap.
 - An old manifest with a mic-failure status is accepted by mix and upload.
+- Per-OS listener code compiles in CI on all three OSes. Runtime device switching on real hardware is UNVERIFIED-LIVE (Nayu).
 
 ## Task 12: In-app updates (added 2026-12-04)
 
@@ -395,6 +396,7 @@ Fix MEDIUM and above through an sdd fix task, as before.
 - `app/src-tauri/tests/fixtures/updater/*` (new: a throwaway test key's public half, a signed fixture file and its signature; the secret half was deleted).
 - `app/{main.html}`, `app/src/{updates.ts (new), api.ts, services.ts, mock.ts, main.ts, dom.ts, sentences.ts, sentences.test.ts, window.css}`.
 - `scripts/{make-release-feed.mjs, lib/release-feed.mjs, release-feed.test.mjs}` (new), `.github/workflows/build.yml`.
+- `.gitattributes` (new: keeps the signed fixture byte-exact on a Windows checkout).
 - `README.md`, `DESIGN.md`, this plan.
 
 **Behaviour:**
@@ -416,4 +418,5 @@ Fix MEDIUM and above through an sdd fix task, as before.
 - Older build sees 0.2.0: a mock app at 0.1.0 checks a local HTTP feed serving a 0.2.0 `latest.json` and is offered 0.2.0; equal and older feeds offer nothing. No GitHub involved.
 - Window: every state rendered from the dev mock, light and dark, at 1100 and 800 wide (`ui-visual-review`, two rounds).
 - CI: build.yml green on the branch; no `v*` tag is pushed by this task.
-- Per-OS listener code compiles in CI on all three OSes. Runtime device switching on real hardware is UNVERIFIED-LIVE (Nayu).
+
+**Known limit (accepted in review):** the second recording check and the install are not one atomic step, so a recording that starts in the few milliseconds between them is not stopped.
