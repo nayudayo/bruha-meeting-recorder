@@ -30,7 +30,8 @@ struct Host {
 
 impl Host {
     fn spawn(socket: &str) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_bruha-recorder-host"))
+        // Not `bruha-recorder-host`: see the second [[bin]] in Cargo.toml.
+        let mut child = Command::new(env!("CARGO_BIN_EXE_bruha-recorder-host-test"))
             .env(OVERRIDE_ENV, socket)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -71,37 +72,7 @@ fn write_frame_raw(out: &mut impl Write, payload: &[u8]) {
     out.flush().unwrap();
 }
 
-/// Waits until a client can connect to the endpoint `socket`.
-///
-/// A Windows named pipe refuses clients until its server is inside `accept`: the instance exists
-/// from the moment the listener is created, but a connect before the accept thread has called
-/// `ConnectNamedPipe` fails with "file not found" and is not queued. A thread that has just been
-/// spawned can take tens of milliseconds to get there on a busy runner, which is long enough for
-/// a host spawned right after to connect first and answer `app_not_running` (CI run 47390267434).
-/// `WaitNamedPipeW` answers true once an instance is waiting for a client and takes none, so the
-/// one connection stays for the host. A Unix socket queues a connect in the kernel, so it needs no
-/// wait.
-#[cfg(windows)]
-fn wait_until_connectable(socket: &str) {
-    use std::time::Instant;
-
-    use widestring::U16CString;
-    use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
-
-    let path = U16CString::from_str(format!(r"\\.\pipe\{socket}")).expect("a pipe name has no NUL");
-    let deadline = Instant::now() + WAIT;
-    // SAFETY: `path` is a NUL-terminated UTF-16 string that outlives the call, which only reads it.
-    while unsafe { WaitNamedPipeW(path.as_ptr(), 1) } == 0 {
-        assert!(Instant::now() < deadline, "no server ever waited on the pipe {socket}");
-        thread::sleep(Duration::from_millis(2));
-    }
-}
-
-#[cfg(not(windows))]
-fn wait_until_connectable(_socket: &str) {}
-
-/// A one-connection app stand-in: acknowledges every line, reports each line and the close. It
-/// returns once the endpoint can take a connection, so a host spawned after it always finds it.
+/// A one-connection app stand-in: acknowledges every line, reports each line and the close.
 fn fake_app(path: &str) -> (Receiver<Option<String>>, thread::JoinHandle<()>) {
     let _ = std::fs::remove_file(path);
     let listener = listen_custom(path).expect("listener");
@@ -121,7 +92,6 @@ fn fake_app(path: &str) -> (Receiver<Option<String>>, thread::JoinHandle<()>) {
             writer.flush().unwrap();
         }
     });
-    wait_until_connectable(path);
     (rx, handle)
 }
 

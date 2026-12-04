@@ -13,6 +13,15 @@ path = "src/lib.rs"
 name = "bruha-recorder-host"
 path = "src/main.rs"
 
+# The same program under a name of its own, for tests/host_binary.rs only. The app's build script
+# (tauri-build) copies the release host over target/<profile>/bruha-recorder-host as its sidecar,
+# which can land after cargo wrote the debug one there. A release host ignores BRUHA_RECORDER_SOCKET
+# on purpose, so a test that ran the sidecar looked for the app on the per-user pipe instead of its
+# own. Nothing else writes this name.
+[[bin]]
+name = "bruha-recorder-host-test"
+path = "src/main.rs"
+
 [dependencies]
 dirs = "=7.0.0"
 interprocess = "=2.4.11"
@@ -26,7 +35,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
-    "Win32_System_Pipes",
     "Win32_System_Threading",
 ] }
 
