@@ -97,7 +97,13 @@ pub fn run<R: Read, W: Write>(mut input: R, mut output: W) -> io::Result<()> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_micros());
     let mut link = match Link::open() {
-        Ok(l) => Some(l),
+        Ok(l) => {
+            eprintln!(
+                "DIAG startup connect ok env={:?} started_us={t0}",
+                std::env::var(crate::socket::OVERRIDE_ENV)
+            );
+            Some(l)
+        }
         Err(e) => {
             let t1 = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

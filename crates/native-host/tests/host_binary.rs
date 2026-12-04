@@ -22,6 +22,10 @@ fn socket_path(tag: &str) -> String {
     }
 }
 
+fn diag(line: String) {
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
 fn now_us() -> u128 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros())
 }
@@ -34,7 +38,7 @@ struct Host {
 
 impl Host {
     fn spawn(socket: &str) -> Self {
-        eprintln!("DIAG spawning host for {socket} at_us={}", now_us());
+        diag(format!("DIAG spawning host for {socket} at_us={}", now_us()));
         let mut child = Command::new(env!("CARGO_BIN_EXE_bruha-recorder-host"))
             .env(OVERRIDE_ENV, socket)
             .stdin(Stdio::piped())
@@ -80,12 +84,12 @@ fn write_frame_raw(out: &mut impl Write, payload: &[u8]) {
 fn fake_app(path: &str) -> (Receiver<Option<String>>, thread::JoinHandle<()>) {
     let _ = std::fs::remove_file(path);
     let listener = listen_custom(path).expect("listener");
-    eprintln!("DIAG listening {path} at_us={}", now_us());
+    diag(format!("DIAG listening {path} at_us={}", now_us()));
     let (tx, rx) = channel();
     let handle = thread::spawn(move || {
-        eprintln!("DIAG accepting {} at_us={}", std::thread::current().name().unwrap_or("?"), now_us());
+        diag(format!("DIAG accepting at_us={}", now_us()));
         let stream = listener.accept().expect("a host connects");
-        eprintln!("DIAG accepted at_us={}", now_us());
+        diag(format!("DIAG accepted at_us={}", now_us()));
         let mut reader = BufReader::new(stream);
         loop {
             let mut line = String::new();
